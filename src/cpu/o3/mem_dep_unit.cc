@@ -38,6 +38,7 @@
 #include "cpu/o3/mem_dep_unit.hh"
 #include "debug/MemDepUnit.hh"
 #include "params/BaseO3CPU.hh"
+#include "sim/cur_tick.hh"
 
 namespace gem5
 {
@@ -51,7 +52,9 @@ int MemDepUnit::MemDepEntry::memdep_insert = 0;
 int MemDepUnit::MemDepEntry::memdep_erase = 0;
 #endif
 
-MemDepUnit::MemDepUnit() : iqPtr(NULL), stats(nullptr) {}
+MemDepUnit::MemDepUnit()
+    : depCheckShift(0), iqPtr(NULL), stats(nullptr)
+{}
 
 MemDepUnit::MemDepUnit(const BaseO3CPUParams &params)
     : _name(params.name + ".memdepunit"),
@@ -68,6 +71,7 @@ MemDepUnit::MemDepUnit(const BaseO3CPUParams &params)
               params.store_set_confidence_cost_gate_enable,
               params.store_set_mdb_confidence_enable,
               params.store_set_mdb_no_overlap_threshold),
+      depCheckShift(params.LSQDepCheckShift),
       iqPtr(NULL),
       stats(nullptr)
 {
@@ -121,6 +125,8 @@ MemDepUnit::init(const BaseO3CPUParams &params, ThreadID tid, CPU *cpu)
                  params.store_set_mdb_confidence_enable,
                  params.store_set_mdb_no_overlap_threshold);
 
+    depCheckShift = params.LSQDepCheckShift;
+
     std::string stats_group_name = csprintf("MemDepUnit__%i", tid);
     cpu->addStatGroup(stats_group_name.c_str(), &stats);
 }
@@ -134,7 +140,79 @@ MemDepUnit::MemDepUnitStats::MemDepUnitStats(statistics::Group *parent)
       ADD_STAT(conflictingLoads, statistics::units::Count::get(),
                "Number of conflicting loads."),
       ADD_STAT(conflictingStores, statistics::units::Count::get(),
-               "Number of conflicting stores.")
+               "Number of conflicting stores."),
+      ADD_STAT(storeSetPredictedLoads, statistics::units::Count::get(),
+               "Number of loads blocked by a tracked StoreSet prediction."),
+      ADD_STAT(storeSetConfidenceBypassed, statistics::units::Count::get(),
+               "Number of loads that bypassed an LFST candidate due to "
+               "StoreSet pair confidence."),
+      ADD_STAT(storeSetConfidenceSamples, statistics::units::Count::get(),
+               "Number of bypass-mode StoreSet pair candidates sampled by "
+               "forcing a wait."),
+      ADD_STAT(storeSetConfidenceThrottleWaits,
+               statistics::units::Count::get(),
+               "Number of StoreSet pair candidates forced to wait by "
+               "violation throttling."),
+      ADD_STAT(storeSetFeedbackOverlap, statistics::units::Count::get(),
+               "Number of StoreSet predicted waits with overlapping "
+               "load/store addresses."),
+      ADD_STAT(storeSetFeedbackNoOverlap, statistics::units::Count::get(),
+               "Number of StoreSet predicted waits with non-overlapping "
+               "load/store addresses."),
+      ADD_STAT(storeSetFeedbackUnresolved, statistics::units::Count::get(),
+               "Number of StoreSet predicted waits without enough address "
+               "information for feedback."),
+      ADD_STAT(storeSetConfidenceViolations, statistics::units::Count::get(),
+               "Number of real memory-order violations attributed to "
+               "StoreSet pairs."),
+      ADD_STAT(storeSetConfidenceStrongWaitTicks,
+               statistics::units::Tick::get(),
+               "Total ticks spent waiting in StoreSet pair strong-wait "
+               "state."),
+      ADD_STAT(storeSetConfidenceSampleWaitTicks,
+               statistics::units::Tick::get(),
+               "Total ticks spent waiting for StoreSet pair confidence "
+               "samples."),
+      ADD_STAT(storeSetConfidenceThrottleWaitTicks,
+               statistics::units::Tick::get(),
+               "Total ticks spent waiting due to StoreSet pair violation "
+               "throttling."),
+      ADD_STAT(storeSetViolationSeqDistance,
+               statistics::units::Count::get(),
+               "Sum of dynamic sequence distance for real StoreSet pair "
+               "violations."),
+      ADD_STAT(storeSetViolationThrottleActivations,
+               statistics::units::Count::get(),
+               "Number of StoreSet pair violations that activated "
+               "throttling."),
+      ADD_STAT(storeSetPairTableEntries, statistics::units::Count::get(),
+               "Current number of live StoreSet pair confidence entries."),
+      ADD_STAT(storeSetPairTableEvictions, statistics::units::Count::get(),
+               "Cumulative StoreSet pair confidence table evictions."),
+      ADD_STAT(storeSetMdbCandidates, statistics::units::Count::get(),
+               "Number of load-PC MDB LFST candidates."),
+      ADD_STAT(storeSetMdbWaits, statistics::units::Count::get(),
+               "Number of load-PC MDB LFST candidates that waited."),
+      ADD_STAT(storeSetMdbBypassed, statistics::units::Count::get(),
+               "Number of load-PC MDB LFST candidates bypassed."),
+      ADD_STAT(storeSetMdbFeedbackOverlap, statistics::units::Count::get(),
+               "Number of MDB candidates with overlapping addresses."),
+      ADD_STAT(storeSetMdbFeedbackNoOverlap,
+               statistics::units::Count::get(),
+               "Number of MDB candidates with non-overlapping "
+               "addresses."),
+      ADD_STAT(storeSetMdbFeedbackUnresolved,
+               statistics::units::Count::get(),
+               "Number of MDB candidates without resolved address "
+               "feedback."),
+      ADD_STAT(storeSetMdbThresholdActivations,
+               statistics::units::Count::get(),
+               "Number of MDB counters that reached the bypass threshold."),
+      ADD_STAT(storeSetMdbViolationResets,
+               statistics::units::Count::get(),
+               "Number of real violations that reset nonzero MDB confidence."),
+      ADD_STAT(storeSetMdbWaitTicks, statistics::units::Tick::get(),
+               "Total ticks spent waiting on load-PC MDB LFST candidates.")
 {
 }
 
@@ -229,25 +307,35 @@ MemDepUnit::insert(const DynInstPtr &inst)
     // Check any barriers and the dependence predictor for any
     // producing memrefs/stores.
     std::vector<InstSeqNum>  producing_stores;
+    bool barrier_dependency = false;
+    StoreSet::CheckInstResult store_set_prediction;
     if ((inst->isLoad() || inst->isAtomic()) && hasLoadBarrier()) {
         DPRINTF(MemDepUnit, "%d load barriers in flight\n",
                 loadBarrierSNs.size());
+        barrier_dependency = true;
         producing_stores.insert(std::end(producing_stores),
                                 std::begin(loadBarrierSNs),
                                 std::end(loadBarrierSNs));
     } else if ((inst->isStore() || inst->isAtomic()) && hasStoreBarrier()) {
         DPRINTF(MemDepUnit, "%d store barriers in flight\n",
                 storeBarrierSNs.size());
+        barrier_dependency = true;
         producing_stores.insert(std::end(producing_stores),
                                 std::begin(storeBarrierSNs),
                                 std::end(storeBarrierSNs));
     } else {
-        InstSeqNum dep = depPred.checkInst(inst->pcState().instAddr()).storeSeqNum;
-        if (dep != 0)
-            producing_stores.push_back(dep);
+        store_set_prediction = depPred.checkInst(inst->pcState().instAddr());
+        if (store_set_prediction.candidate()) {
+            producing_stores.push_back(store_set_prediction.storeSeqNum);
+        }
     }
 
     std::vector<MemDepEntryPtr> store_entries;
+    std::vector<InstSeqNum> actual_producing_stores;
+    MemDepEntryPtr store_set_entry;
+    StoreSet::PairDecision store_set_decision;
+    bool has_store_set_decision = false;
+    bool has_store_set_mdb = false;
 
     // If there is a producing store, try to find the entry.
     for (auto producing_store : producing_stores) {
@@ -256,7 +344,65 @@ MemDepUnit::insert(const DynInstPtr &inst)
         MemDepHashIt hash_it = memDepHash.find(producing_store);
 
         if (hash_it != memDepHash.end()) {
+            if (!barrier_dependency && store_set_prediction.candidate() &&
+                    producing_store == store_set_prediction.storeSeqNum &&
+                    depPred.confidenceEnabled() && inst->isLoad()) {
+                const Addr store_pc =
+                    hash_it->second->inst->pcState().instAddr();
+                auto decision = depPred.checkPair(store_pc,
+                    inst->pcState().instAddr());
+                updateStoreSetTableStats();
+
+                if (decision.reason ==
+                        StoreSet::PairDecisionReason::Sample) {
+                    ++stats.storeSetConfidenceSamples;
+                } else if (decision.reason ==
+                        StoreSet::PairDecisionReason::Throttled) {
+                    ++stats.storeSetConfidenceThrottleWaits;
+                } else if (decision.bypassed()) {
+                    ++stats.storeSetConfidenceBypassed;
+                    DPRINTF(MemDepUnit, "Producer [sn:%lli] bypassed by "
+                            "StoreSet pair confidence\n", producing_store);
+                    continue;
+                }
+
+                store_set_entry = hash_it->second;
+                store_set_decision = decision;
+                has_store_set_decision = true;
+            } else if (!barrier_dependency &&
+                    store_set_prediction.candidate() &&
+                    producing_store == store_set_prediction.storeSeqNum &&
+                    depPred.mdbConfidenceEnabled() && inst->isLoad()) {
+                ++stats.storeSetMdbCandidates;
+                if (depPred.checkMdbBypass(
+                        inst->pcState().instAddr())) {
+                    ++stats.storeSetMdbBypassed;
+                    auto &prediction = inst_entry->storeSetPrediction;
+                    prediction.valid = true;
+                    prediction.mdb = true;
+                    prediction.storeSeqNum = producing_store;
+                    prediction.storePC =
+                        hash_it->second->inst->pcState().instAddr();
+                    if (hash_it->second->inst->effAddrValid() &&
+                        hash_it->second->inst->effSize != 0) {
+                        prediction.storeAddrValid = true;
+                        prediction.storeEffAddr =
+                            hash_it->second->inst->effAddr;
+                        prediction.storeEffSize =
+                            hash_it->second->inst->effSize;
+                    }
+                    DPRINTF(MemDepUnit, "Producer [sn:%lli] bypassed by "
+                            "load-PC MDB confidence\n", producing_store);
+                    continue;
+                }
+
+                ++stats.storeSetMdbWaits;
+                store_set_entry = hash_it->second;
+                has_store_set_mdb = true;
+            }
+
             store_entries.push_back((*hash_it).second);
+            actual_producing_stores.push_back(producing_store);
             DPRINTF(MemDepUnit, "Producer found\n");
         }
     }
@@ -277,7 +423,7 @@ MemDepUnit::insert(const DynInstPtr &inst)
     } else {
         // Otherwise make the instruction dependent on the store/barrier.
         DPRINTF(MemDepUnit, "Adding to dependency list\n");
-        for ([[maybe_unused]] auto producing_store : producing_stores)
+        for ([[maybe_unused]] auto producing_store : actual_producing_stores)
             DPRINTF(MemDepUnit, "\tinst PC %s is dependent on [sn:%lli].\n",
                 inst->pcState(), producing_store);
 
@@ -293,6 +439,24 @@ MemDepUnit::insert(const DynInstPtr &inst)
             store_entry->dependInsts.push_back(inst_entry);
 
         inst_entry->memDeps = store_entries.size();
+
+        if ((depPred.confidenceEnabled() || depPred.mdbConfidenceEnabled()) &&
+            inst->isLoad() && store_set_entry) {
+            inst_entry->storeSetPrediction.valid = true;
+            inst_entry->storeSetPrediction.storeSeqNum =
+                store_set_entry->inst->seqNum;
+            inst_entry->storeSetPrediction.storePC =
+                store_set_entry->inst->pcState().instAddr();
+            if (has_store_set_decision) {
+                inst_entry->storeSetPrediction.reason =
+                    store_set_decision.reason;
+            }
+            if (has_store_set_mdb) {
+                inst_entry->storeSetPrediction.mdb = true;
+            }
+            inst_entry->storeSetPrediction.waitStartTick = curTick();
+            ++stats.storeSetPredictedLoads;
+        }
 
         if (inst->isLoad()) {
             ++stats.conflictingLoads;
@@ -310,6 +474,7 @@ MemDepUnit::insert(const DynInstPtr &inst)
 
         depPred.insertStore(inst->pcState().instAddr(), inst->seqNum,
                 inst->threadNumber);
+        updateStoreSetTableStats();
 
         ++stats.insertedStores;
     } else if (inst->isLoad()) {
@@ -332,6 +497,7 @@ MemDepUnit::insertNonSpec(const DynInstPtr &inst)
 
         depPred.insertStore(inst->pcState().instAddr(), inst->seqNum,
                 inst->threadNumber);
+        updateStoreSetTableStats();
 
         ++stats.insertedStores;
     } else if (inst->isLoad()) {
@@ -449,6 +615,19 @@ MemDepUnit::completed(const DynInstPtr &inst)
 void
 MemDepUnit::completeInst(const DynInstPtr &inst)
 {
+    if ((depPred.confidenceEnabled() || depPred.mdbConfidenceEnabled()) &&
+        inst->isLoad()) {
+        MemDepHashIt hash_it = memDepHash.find(inst->seqNum);
+        if (hash_it != memDepHash.end()) {
+            if (depPred.confidenceEnabled()) {
+                resolveStoreSetPrediction(hash_it->second);
+            }
+            if (depPred.mdbConfidenceEnabled()) {
+                resolveMdbPrediction(hash_it->second);
+            }
+        }
+    }
+
     wakeDependents(inst);
     completed(inst);
     InstSeqNum barr_sn = inst->seqNum;
@@ -499,6 +678,22 @@ MemDepUnit::wakeDependents(const DynInstPtr &inst)
         DPRINTF(MemDepUnit, "Waking up a dependent inst, "
                 "[sn:%lli].\n",
                 woken_inst->inst->seqNum);
+
+        auto &prediction = woken_inst->storeSetPrediction;
+        if ((depPred.confidenceEnabled() || depPred.mdbConfidenceEnabled()) &&
+            prediction.valid &&
+            prediction.storeSeqNum == inst->seqNum) {
+            if (prediction.mdb) {
+                recordMdbWaitCost(woken_inst);
+            } else {
+                recordStoreSetWaitCost(woken_inst);
+            }
+            if (inst->effAddrValid() && inst->effSize != 0) {
+                prediction.storeAddrValid = true;
+                prediction.storeEffAddr = inst->effAddr;
+                prediction.storeEffSize = inst->effSize;
+            }
+        }
 
         assert(woken_inst->memDeps > 0);
         woken_inst->memDeps -= 1;
@@ -596,9 +791,25 @@ MemDepUnit::violation(const DynInstPtr &store_inst,
     DPRINTF(MemDepUnit, "Passing violating PCs to store sets,"
             " load: %#x, store: %#x\n", violating_load->pcState().instAddr(),
             store_inst->pcState().instAddr());
+
     // Tell the memory dependence unit of the violation.
-    depPred.violation(store_inst->pcState().instAddr(),
-            violating_load->pcState().instAddr());
+    InstSeqNum seq_distance = 0;
+    if (violating_load->seqNum > store_inst->seqNum) {
+        seq_distance = violating_load->seqNum - store_inst->seqNum;
+    }
+    bool predictor_event = depPred.violation(
+        store_inst->pcState().instAddr(),
+        violating_load->pcState().instAddr(), seq_distance);
+    if (depPred.confidenceEnabled()) {
+        ++stats.storeSetConfidenceViolations;
+        stats.storeSetViolationSeqDistance += seq_distance;
+        if (predictor_event) {
+            ++stats.storeSetViolationThrottleActivations;
+        }
+        updateStoreSetTableStats();
+    } else if (depPred.mdbConfidenceEnabled() && predictor_event) {
+        ++stats.storeSetMdbViolationResets;
+    }
 }
 
 void
@@ -618,6 +829,137 @@ MemDepUnit::findInHash(const DynInstConstPtr &inst)
     assert(hash_it != memDepHash.end());
 
     return (*hash_it).second;
+}
+
+void
+MemDepUnit::resolveStoreSetPrediction(const MemDepEntryPtr &entry)
+{
+    auto &prediction = entry->storeSetPrediction;
+    if (!prediction.valid) {
+        return;
+    }
+
+    if (!entry->inst->effAddrValid() || entry->inst->effSize == 0 ||
+        !prediction.storeAddrValid || prediction.storeEffSize == 0) {
+        ++stats.storeSetFeedbackUnresolved;
+        prediction.valid = false;
+        return;
+    }
+
+    bool overlap = storeSetPredictionOverlaps(entry);
+    depPred.resolvePrediction(prediction.storePC,
+                              entry->inst->pcState().instAddr(), overlap);
+    updateStoreSetTableStats();
+
+    if (overlap) {
+        ++stats.storeSetFeedbackOverlap;
+    } else {
+        ++stats.storeSetFeedbackNoOverlap;
+    }
+
+    prediction.valid = false;
+}
+
+void
+MemDepUnit::resolveMdbPrediction(const MemDepEntryPtr &entry)
+{
+    auto &prediction = entry->storeSetPrediction;
+    if (!prediction.valid || !prediction.mdb) {
+        return;
+    }
+
+    if (!entry->inst->effAddrValid() || entry->inst->effSize == 0 ||
+        !prediction.storeAddrValid || prediction.storeEffSize == 0) {
+        ++stats.storeSetMdbFeedbackUnresolved;
+        prediction.valid = false;
+        return;
+    }
+
+    bool overlap = storeSetPredictionOverlaps(entry);
+    bool threshold_activated = depPred.resolveMdbPrediction(
+        entry->inst->pcState().instAddr(), overlap);
+
+    if (overlap) {
+        ++stats.storeSetMdbFeedbackOverlap;
+    } else {
+        ++stats.storeSetMdbFeedbackNoOverlap;
+    }
+    if (threshold_activated) {
+        ++stats.storeSetMdbThresholdActivations;
+    }
+
+    prediction.valid = false;
+}
+
+bool
+MemDepUnit::storeSetPredictionOverlaps(const MemDepEntryPtr &entry) const
+{
+    const auto &prediction = entry->storeSetPrediction;
+
+    Addr store_addr1 = prediction.storeEffAddr >> depCheckShift;
+    Addr store_addr2 = (prediction.storeEffAddr +
+        prediction.storeEffSize - 1) >> depCheckShift;
+    Addr load_addr1 = entry->inst->effAddr >> depCheckShift;
+    Addr load_addr2 = (entry->inst->effAddr + entry->inst->effSize - 1) >>
+        depCheckShift;
+
+    return store_addr1 <= load_addr2 && store_addr2 >= load_addr1;
+}
+
+void
+MemDepUnit::recordStoreSetWaitCost(const MemDepEntryPtr &entry)
+{
+    auto &prediction = entry->storeSetPrediction;
+    if (!prediction.valid || prediction.waitCostRecorded) {
+        return;
+    }
+
+    Tick wait_ticks = curTick() - prediction.waitStartTick;
+    prediction.waitTicks = wait_ticks;
+    switch (prediction.reason) {
+      case StoreSet::PairDecisionReason::Sample:
+        stats.storeSetConfidenceSampleWaitTicks += wait_ticks;
+        break;
+      case StoreSet::PairDecisionReason::Throttled:
+        stats.storeSetConfidenceThrottleWaitTicks += wait_ticks;
+        break;
+      case StoreSet::PairDecisionReason::StrongWait:
+      case StoreSet::PairDecisionReason::Disabled:
+      case StoreSet::PairDecisionReason::Bypass:
+        stats.storeSetConfidenceStrongWaitTicks += wait_ticks;
+        break;
+    }
+
+    depPred.recordWaitCost(prediction.storePC,
+                           entry->inst->pcState().instAddr(), wait_ticks);
+    prediction.waitCostRecorded = true;
+    updateStoreSetTableStats();
+}
+
+void
+MemDepUnit::recordMdbWaitCost(const MemDepEntryPtr &entry)
+{
+    auto &prediction = entry->storeSetPrediction;
+    if (!prediction.valid || !prediction.mdb ||
+        prediction.waitCostRecorded) {
+        return;
+    }
+
+    Tick wait_ticks = curTick() - prediction.waitStartTick;
+    prediction.waitTicks = wait_ticks;
+    stats.storeSetMdbWaitTicks += wait_ticks;
+    prediction.waitCostRecorded = true;
+}
+
+void
+MemDepUnit::updateStoreSetTableStats()
+{
+    if (!depPred.confidenceEnabled()) {
+        return;
+    }
+
+    stats.storeSetPairTableEntries = depPred.pairTableSize();
+    stats.storeSetPairTableEvictions = depPred.pairTableEvictions();
 }
 
 void

@@ -42,8 +42,10 @@
 #define __CPU_O3_MEM_DEP_UNIT_HH__
 
 #include <list>
+#include <map>
 #include <memory>
 #include <set>
+#include <string>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -200,6 +202,25 @@ class MemDepUnit
         /** A vector of any dependent instructions. */
         std::vector<MemDepEntryPtr> dependInsts;
 
+        struct StoreSetPrediction
+        {
+            bool valid = false;
+            InstSeqNum storeSeqNum = 0;
+            Addr storePC = 0;
+            StoreSet::PairDecisionReason reason =
+                StoreSet::PairDecisionReason::Disabled;
+            Tick waitStartTick = 0;
+            Tick waitTicks = 0;
+            bool waitCostRecorded = false;
+            bool storeAddrValid = false;
+            Addr storeEffAddr = 0;
+            unsigned storeEffSize = 0;
+            bool mdb = false;
+        };
+
+        /** StoreSet pair edge used for confidence feedback. */
+        StoreSetPrediction storeSetPrediction;
+
         /** If the registers are ready or not. */
         bool regsReady = false;
         /** Number of memory dependencies that need to be satisfied. */
@@ -223,6 +244,24 @@ class MemDepUnit
     /** Moves an entry to the ready list. */
     void moveToReady(MemDepEntryPtr &ready_inst_entry);
 
+    /** Resolves a previously predicted StoreSet wait edge for a load. */
+    void resolveStoreSetPrediction(const MemDepEntryPtr &entry);
+
+    /** Returns whether the predicted producer store overlaps the load. */
+    bool storeSetPredictionOverlaps(const MemDepEntryPtr &entry) const;
+
+    /** Records elapsed wait ticks for a predicted StoreSet dependency. */
+    void recordStoreSetWaitCost(const MemDepEntryPtr &entry);
+
+    /** Resolves a waited load-PC MDB prediction. */
+    void resolveMdbPrediction(const MemDepEntryPtr &entry);
+
+    /** Records elapsed wait ticks for a waited load-PC MDB prediction. */
+    void recordMdbWaitCost(const MemDepEntryPtr &entry);
+
+    /** Refreshes instantaneous/cumulative StoreSet table stats. */
+    void updateStoreSetTableStats();
+
     typedef std::unordered_map<InstSeqNum, MemDepEntryPtr, SNHash> MemDepHash;
 
     typedef typename MemDepHash::iterator MemDepHashIt;
@@ -242,6 +281,9 @@ class MemDepUnit
      *  upon.
      */
     StoreSet depPred;
+
+    /** Address shift used to match LSQ dependency overlap granularity. */
+    unsigned depCheckShift;
 
     /** Sequence numbers of outstanding load barriers. */
     std::unordered_set<InstSeqNum> loadBarrierSNs;
@@ -276,6 +318,54 @@ class MemDepUnit
         /** Stat for number of conflicting stores that had to wait for a
          *  store. */
         statistics::Scalar conflictingStores;
+        /** StoreSet-predicted loads that actually waited on a tracked store. */
+        statistics::Scalar storeSetPredictedLoads;
+        /** StoreSet pair LFST candidates bypassed by confidence gating. */
+        statistics::Scalar storeSetConfidenceBypassed;
+        /** Bypass-state StoreSet pair candidates forced to wait for sampling. */
+        statistics::Scalar storeSetConfidenceSamples;
+        /** StoreSet pair candidates forced to wait by violation throttling. */
+        statistics::Scalar storeSetConfidenceThrottleWaits;
+        /** Predicted waits whose resolved load/store ranges overlapped. */
+        statistics::Scalar storeSetFeedbackOverlap;
+        /** Predicted waits whose resolved load/store ranges did not overlap. */
+        statistics::Scalar storeSetFeedbackNoOverlap;
+        /** Predicted waits without enough address information for feedback. */
+        statistics::Scalar storeSetFeedbackUnresolved;
+        /** Real memory-order violations attributed to StoreSet pairs. */
+        statistics::Scalar storeSetConfidenceViolations;
+        /** Total ticks spent waiting in strong-wait pair state. */
+        statistics::Scalar storeSetConfidenceStrongWaitTicks;
+        /** Total ticks spent waiting for bypass-mode pair samples. */
+        statistics::Scalar storeSetConfidenceSampleWaitTicks;
+        /** Total ticks spent waiting due to pair violation throttling. */
+        statistics::Scalar storeSetConfidenceThrottleWaitTicks;
+        /** Sum of sequence distance for StoreSet-attributed violations. */
+        statistics::Scalar storeSetViolationSeqDistance;
+        /** Number of StoreSet pair violations that activated throttling. */
+        statistics::Scalar storeSetViolationThrottleActivations;
+        /** Current number of live StoreSet pair confidence entries. */
+        statistics::Scalar storeSetPairTableEntries;
+        /** Cumulative StoreSet pair confidence table evictions. */
+        statistics::Scalar storeSetPairTableEvictions;
+        /** Load-PC MDB LFST candidates seen. */
+        statistics::Scalar storeSetMdbCandidates;
+        /** Load-PC MDB LFST candidates that waited. */
+        statistics::Scalar storeSetMdbWaits;
+        /** Load-PC MDB LFST candidates bypassed at threshold. */
+        statistics::Scalar storeSetMdbBypassed;
+        /** MDB candidates with resolved overlapping addresses. */
+        statistics::Scalar storeSetMdbFeedbackOverlap;
+        /** MDB candidates with resolved non-overlapping addresses. */
+        statistics::Scalar storeSetMdbFeedbackNoOverlap;
+        /** MDB candidates without resolved address feedback. */
+        statistics::Scalar storeSetMdbFeedbackUnresolved;
+        /** MDB counters that reached the bypass threshold. */
+        statistics::Scalar storeSetMdbThresholdActivations;
+        /** Real violations that reset nonzero MDB confidence. */
+        statistics::Scalar storeSetMdbViolationResets;
+        /** Total ticks spent waiting on MDB LFST candidates. */
+        statistics::Scalar storeSetMdbWaitTicks;
     } stats;
 };
 
