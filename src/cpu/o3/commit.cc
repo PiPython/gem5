@@ -1090,6 +1090,12 @@ Commit::commitInsts()
                 if (!interrupt && avoidQuiesceLiveLock &&
                     onInstBoundary && cpu->checkInterrupts(0))
                     squashAfter(tid, head_inst);
+
+                // An instruction-count ROI boundary may fall in the middle
+                // of this cycle's commit group. Stop after the triggering
+                // instruction so the measured retirement count is exact.
+                if (cpu->consumeInstStopTriggered())
+                    break;
             } else {
                 DPRINTF(Commit, "Unable to commit head instruction PC:%s "
                         "[tid:%i] [sn:%llu].\n",

@@ -479,6 +479,10 @@ class BaseCPU : public ClockedObject
      */
     void scheduleInstStop(ThreadID tid, Counter insts, std::string cause);
 
+    /** Schedule an instruction stop that truncates an O3 commit group. */
+    void schedulePreciseInstStop(
+        ThreadID tid, Counter insts, std::string cause);
+
     /**
      * Schedule simpoint events using the scheduleInstStop function.
      *
@@ -499,6 +503,18 @@ class BaseCPU : public ClockedObject
      * @param max_insts Number of instructions into the future.
      */
     void scheduleInstStopAnyThread(Counter max_insts);
+
+    /** Schedule a precise instruction stop for every hardware thread. */
+    void schedulePreciseInstStopAnyThread(Counter max_insts);
+
+    /** Consume an instruction-count exit raised during this commit cycle. */
+    bool
+    consumeInstStopTriggered()
+    {
+        const bool triggered = _instStopTriggered;
+        _instStopTriggered = false;
+        return triggered;
+    }
 
     /**
      * Get the number of instructions executed by the specified thread
@@ -705,6 +721,8 @@ class BaseCPU : public ClockedObject
     } baseStats;
 
   private:
+    bool _instStopTriggered = false;
+
     std::vector<AddressMonitor> addressMonitor;
 
   public:

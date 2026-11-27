@@ -39,8 +39,10 @@ at: http://www.arm.com/ResearchEnablement/SystemModeling
 """
 
 import argparse
+import json
 import os
 import shlex
+import sys
 
 import m5
 from m5.objects import *
@@ -216,8 +218,48 @@ def main():
         "Direct parameters of the root object are not accessible, "
         "only parameters of its children.",
     )
+    parser.add_argument(
+        "--roi-workbegin",
+        action="store_true",
+        help=(
+            "Wait for an m5 workbegin marker before instruction-count ROI "
+            "control."
+        ),
+    )
+    parser.add_argument(
+        "--warmup-insts",
+        type=int,
+        default=0,
+        help="Committed instructions to warm up after workbegin.",
+    )
+    parser.add_argument(
+        "--measure-insts",
+        type=int,
+        default=0,
+        help="Committed instructions to measure after the warmup stats reset.",
+    )
 
     args = parser.parse_args()
+
+    roi_values = (args.warmup_insts, args.measure_insts)
+    if args.roi_workbegin:
+        if any(value <= 0 for value in roi_values):
+            parser.error(
+                "--roi-workbegin requires positive --warmup-insts and "
+                "--measure-insts"
+            )
+        if args.num_cores != 1:
+            parser.error(
+                "instruction-count ROI control currently requires one core"
+            )
+        if args.cpu != "o3":
+            parser.error(
+                "precise instruction-count ROI control requires --cpu=o3"
+            )
+    elif any(value != 0 for value in roi_values):
+        parser.error(
+            "--warmup-insts and --measure-insts require --roi-workbegin"
+        )
 
     # Create a single root node for gem5's object hierarchy. There can
     # only exist one root node in the simulator at any given
@@ -228,21 +270,91 @@ def main():
     # Populate the root node with a system. A system corresponds to a
     # single node with shared memory.
     root.system = create(args)
+    if args.roi_workbegin:
+        root.system.exit_on_work_items = True
     root.apply_config(args.param)
 
     # Instantiate the C++ object hierarchy. After this point,
     # SimObjects can't be instantiated anymore.
     m5.instantiate()
 
-    # Start the simulator. This gives control to the C++ world and
-    # starts the simulator. The returned event tells the simulation
-    # script why the simulator exited.
-    event = m5.simulate()
+    if not args.roi_workbegin:
+        # Preserve the original single-stage behavior when ROI control is off.
+        event = m5.simulate()
+        print(f"{event.getCause()} ({event.getCode()}) @ {m5.curTick()}")
+        return
 
-    # Print the reason for the simulation exit. Some exit codes are
-    # requests for service (e.g., checkpoints) from the simulation
-    # script. We'll just ignore them here and exit.
-    print(f"{event.getCause()} ({event.getCode()}) @ {m5.curTick()}")
+    cpu = root.system.cpu_cluster.cpus[0]
+
+    def inst_count():
+        return int(cpu.getCurrentInstCount(0))
+
+    def require_cause(event, expected, stage):
+        cause = event.getCause()
+        if cause != expected:
+            raise RuntimeError(
+                f"ROI {stage} ended with {cause!r}, expected {expected!r}"
+            )
+        print(f"ROI {stage}: {cause} ({event.getCode()}) @ {m5.curTick()}")
+        return cause
+
+    work_event = m5.simulate()
+    work_cause = require_cause(work_event, "workbegin", "workbegin")
+    work_inst = inst_count()
+    work_tick = int(m5.curTick())
+
+    cpu.schedulePreciseInstStopAnyThread(args.warmup_insts)
+    warmup_event = m5.simulate()
+    warmup_cause = require_cause(
+        warmup_event,
+        "a thread reached the max instruction count",
+        "warmup",
+    )
+    warmup_end_inst = inst_count()
+    warmup_end_tick = int(m5.curTick())
+    if warmup_end_inst - work_inst != args.warmup_insts:
+        raise RuntimeError(
+            "ROI warmup committed-instruction delta mismatch: "
+            f"{warmup_end_inst - work_inst} != {args.warmup_insts}"
+        )
+
+    # Reset statistics only. CPU, caches, SSIT/LFST, and MDB state stay live.
+    m5.stats.reset()
+
+    cpu.schedulePreciseInstStopAnyThread(args.measure_insts)
+    measure_event = m5.simulate()
+    measure_cause = require_cause(
+        measure_event,
+        "a thread reached the max instruction count",
+        "measurement",
+    )
+    measure_end_inst = inst_count()
+    measure_end_tick = int(m5.curTick())
+    if measure_end_inst - warmup_end_inst != args.measure_insts:
+        raise RuntimeError(
+            "ROI measurement committed-instruction delta mismatch: "
+            f"{measure_end_inst - warmup_end_inst} != {args.measure_insts}"
+        )
+
+    metadata = {
+        "workbegin_cause": work_cause,
+        "workbegin_inst": work_inst,
+        "workbegin_tick": work_tick,
+        "warmup_cause": warmup_cause,
+        "warmup_insts": args.warmup_insts,
+        "warmup_end_inst": warmup_end_inst,
+        "warmup_end_tick": warmup_end_tick,
+        "warmup_ticks": warmup_end_tick - work_tick,
+        "measure_cause": measure_cause,
+        "measure_insts": args.measure_insts,
+        "measure_end_inst": measure_end_inst,
+        "measure_end_tick": measure_end_tick,
+        "measure_ticks": measure_end_tick - warmup_end_tick,
+    }
+    metadata_path = os.path.join(m5.options.outdir, "roi_meta.json")
+    with open(metadata_path, "w", encoding="utf-8") as stream:
+        json.dump(metadata, stream, indent=2, sort_keys=True)
+        stream.write("\n")
 
 
 if __name__ == "__m5_main__":

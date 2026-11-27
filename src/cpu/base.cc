@@ -779,6 +779,22 @@ BaseCPU::scheduleInstStop(ThreadID tid, Counter insts, std::string cause)
     threadContexts[tid]->scheduleInstCountEvent(event, now + insts);
 }
 
+void
+BaseCPU::schedulePreciseInstStop(
+    ThreadID tid, Counter insts, std::string cause)
+{
+    const Tick now(getCurrentInstCount(tid));
+    _instStopTriggered = false;
+    Event *event = new EventFunctionWrapper(
+        [this, cause]() {
+            _instStopTriggered = true;
+            exitSimLoop(cause, 0);
+        },
+        cause, true, Event::Sim_Exit_Pri);
+
+    threadContexts[tid]->scheduleInstCountEvent(event, now + insts);
+}
+
 Tick
 BaseCPU::getCurrentInstCount(ThreadID tid)
 {
@@ -852,6 +868,15 @@ BaseCPU::scheduleInstStopAnyThread(Counter max_insts)
     std::string cause = "a thread reached the max instruction count";
     for (ThreadID tid = 0; tid < numThreads; ++tid) {
         scheduleInstStop(tid, max_insts, cause);
+    }
+}
+
+void
+BaseCPU::schedulePreciseInstStopAnyThread(Counter max_insts)
+{
+    std::string cause = "a thread reached the max instruction count";
+    for (ThreadID tid = 0; tid < numThreads; ++tid) {
+        schedulePreciseInstStop(tid, max_insts, cause);
     }
 }
 
