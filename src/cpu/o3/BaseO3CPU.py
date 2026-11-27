@@ -154,6 +154,49 @@ class BaseO3CPU(BaseCPU):
         "Number of load/store insts before the dep predictor "
         "should be invalidated",
     )
+    store_set_confidence_enable = Param.Bool(
+        False, "Enable StoreSet store/load pair confidence gating"
+    )
+    store_set_confidence_threshold = Param.Unsigned(
+        3,
+        "Consecutive non-overlapping StoreSet pair samples required "
+        "before bypassing an LFST dependency",
+    )
+    store_set_confidence_sample_period = Param.Unsigned(
+        16,
+        "Number of bypassed StoreSet pair candidates between forced "
+        "wait samples",
+    )
+    store_set_confidence_violation_rate_threshold = Param.Percent(
+        10,
+        "StoreSet pair violation-rate threshold for disabling confidence "
+        "bypass temporarily",
+    )
+    store_set_confidence_throttle_period = Param.Unsigned(
+        64,
+        "Number of StoreSet pair candidates to force waiting after the "
+        "violation-rate threshold is exceeded",
+    )
+    store_set_confidence_min_accesses = Param.Unsigned(
+        8,
+        "Minimum StoreSet pair candidates required before violation-rate "
+        "throttling can activate",
+    )
+    store_set_confidence_table_entries = Param.Unsigned(
+        256, "Number of StoreSet store/load pair confidence entries"
+    )
+    store_set_confidence_cost_gate_enable = Param.Bool(
+        False, "Enable StoreSet pair cost-aware confidence bypass gating"
+    )
+    store_set_mdb_confidence_enable = Param.Bool(
+        False,
+        "Enable load-PC StoreSet MDB no-overlap confidence gating",
+    )
+    store_set_mdb_no_overlap_threshold = Param.Unsigned(
+        3,
+        "Consecutive no-overlap waits required before a load-PC MDB entry "
+        "bypasses LFST dependencies",
+    )
     LFSTSize = Param.Unsigned(1024, "Last fetched store table size")
     SSITSize = Param.MemorySize("1024", "Store set ID table size")
     SSITAssoc = Param.Unsigned(1, "SSIT table associativity")

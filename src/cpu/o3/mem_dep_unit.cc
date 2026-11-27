@@ -57,7 +57,17 @@ MemDepUnit::MemDepUnit(const BaseO3CPUParams &params)
     : _name(params.name + ".memdepunit"),
       depPred(_name + ".storesets", params.store_set_clear_period,
               params.SSITSize, params.SSITAssoc, params.SSITReplPolicy,
-              params.SSITIndexingPolicy, params.LFSTSize),
+              params.SSITIndexingPolicy, params.LFSTSize,
+              params.store_set_confidence_enable,
+              params.store_set_confidence_threshold,
+              params.store_set_confidence_sample_period,
+              params.store_set_confidence_violation_rate_threshold,
+              params.store_set_confidence_throttle_period,
+              params.store_set_confidence_min_accesses,
+              params.store_set_confidence_table_entries,
+              params.store_set_confidence_cost_gate_enable,
+              params.store_set_mdb_confidence_enable,
+              params.store_set_mdb_no_overlap_threshold),
       iqPtr(NULL),
       stats(nullptr)
 {
@@ -99,7 +109,17 @@ MemDepUnit::init(const BaseO3CPUParams &params, ThreadID tid, CPU *cpu)
 
     depPred.init(params.store_set_clear_period,
                  params.SSITSize, params.SSITAssoc, params.SSITReplPolicy,
-                 params.SSITIndexingPolicy, params.LFSTSize);
+                 params.SSITIndexingPolicy, params.LFSTSize,
+                 params.store_set_confidence_enable,
+                 params.store_set_confidence_threshold,
+                 params.store_set_confidence_sample_period,
+                 params.store_set_confidence_violation_rate_threshold,
+                 params.store_set_confidence_throttle_period,
+                 params.store_set_confidence_min_accesses,
+                 params.store_set_confidence_table_entries,
+                 params.store_set_confidence_cost_gate_enable,
+                 params.store_set_mdb_confidence_enable,
+                 params.store_set_mdb_no_overlap_threshold);
 
     std::string stats_group_name = csprintf("MemDepUnit__%i", tid);
     cpu->addStatGroup(stats_group_name.c_str(), &stats);
@@ -222,7 +242,7 @@ MemDepUnit::insert(const DynInstPtr &inst)
                                 std::begin(storeBarrierSNs),
                                 std::end(storeBarrierSNs));
     } else {
-        InstSeqNum dep = depPred.checkInst(inst->pcState().instAddr());
+        InstSeqNum dep = depPred.checkInst(inst->pcState().instAddr()).storeSeqNum;
         if (dep != 0)
             producing_stores.push_back(dep);
     }

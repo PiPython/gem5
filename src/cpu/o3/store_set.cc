@@ -43,13 +43,31 @@ namespace o3
 StoreSet::StoreSet(std::string_view name_, uint64_t clear_period,
                    size_t _SSIT_entries, int _SSIT_assoc,
                    replacement_policy::Base *_replPolicy,
-                   BaseIndexingPolicy *_indexingPolicy, int _LFST_size)
+                   BaseIndexingPolicy *_indexingPolicy, int _LFST_size,
+                   bool confidence_enable, unsigned confidence_threshold,
+                   unsigned confidence_sample_period,
+                   unsigned confidence_violation_rate_threshold,
+                   unsigned confidence_throttle_period,
+                   unsigned confidence_min_accesses,
+                   unsigned confidence_table_entries,
+                   bool confidence_cost_gate_enable,
+                   bool mdb_confidence_enable,
+                   unsigned mdb_no_overlap_threshold)
   : Named(name_),
     SSIT("SSIT", _SSIT_entries, _SSIT_assoc,
 	 _replPolicy, _indexingPolicy,
 	 SSITEntry(genTagExtractor(_indexingPolicy))),
     clearPeriod(clear_period), SSITSize(_SSIT_entries),
-    LFSTSize(_LFST_size)
+    LFSTSize(_LFST_size), confidenceEnable(confidence_enable),
+    confidenceThreshold(confidence_threshold),
+    confidenceSamplePeriod(confidence_sample_period),
+    confidenceViolationRateThreshold(confidence_violation_rate_threshold),
+    confidenceThrottlePeriod(confidence_throttle_period),
+    confidenceMinAccesses(confidence_min_accesses),
+    confidenceTableEntries(confidence_table_entries),
+    confidenceCostGateEnable(confidence_cost_gate_enable),
+    mdbConfidenceEnable(mdb_confidence_enable),
+    mdbNoOverlapThreshold(mdb_no_overlap_threshold)
 {
     DPRINTF(StoreSet, "StoreSet: Creating store set object.\n");
     DPRINTF(StoreSet, "StoreSet: SSIT size: %i, LFST size: %i.\n",
@@ -62,6 +80,21 @@ StoreSet::StoreSet(std::string_view name_, uint64_t clear_period,
     if (!isPowerOf2(LFSTSize)) {
         fatal("Invalid LFST size!\n");
     }
+
+    fatal_if(confidenceEnable && confidenceThreshold == 0,
+             "StoreSet confidence threshold must be greater than zero");
+    fatal_if(confidenceEnable && confidenceSamplePeriod == 0,
+             "StoreSet confidence sample period must be greater than zero");
+    fatal_if(confidenceEnable && confidenceMinAccesses == 0,
+             "StoreSet confidence min accesses must be greater than zero");
+    fatal_if(confidenceEnable && confidenceTableEntries == 0,
+             "StoreSet confidence table entries must be greater than zero");
+    fatal_if(confidenceViolationRateThreshold > 100,
+             "StoreSet confidence violation-rate threshold must be <= 100");
+    fatal_if(mdbConfidenceEnable && mdbNoOverlapThreshold == 0,
+             "StoreSet MDB no-overlap threshold must be greater than zero");
+    fatal_if(confidenceEnable && mdbConfidenceEnable,
+             "StoreSet pair and MDB confidence modes are mutually exclusive");
 
     LFST.resize(LFSTSize);
 
@@ -82,15 +115,49 @@ StoreSet::~StoreSet()
 void
 StoreSet::init(uint64_t clear_period, size_t _SSIT_entries,
                int _SSIT_assoc, replacement_policy::Base *_replPolicy,
-               BaseIndexingPolicy *_indexingPolicy, int _LFST_size)
+               BaseIndexingPolicy *_indexingPolicy, int _LFST_size,
+               bool confidence_enable, unsigned confidence_threshold,
+               unsigned confidence_sample_period,
+               unsigned confidence_violation_rate_threshold,
+               unsigned confidence_throttle_period,
+               unsigned confidence_min_accesses,
+               unsigned confidence_table_entries,
+               bool confidence_cost_gate_enable,
+               bool mdb_confidence_enable,
+               unsigned mdb_no_overlap_threshold)
 {
     SSITSize = _SSIT_entries;
     LFSTSize = _LFST_size;
     clearPeriod = clear_period;
+    confidenceEnable = confidence_enable;
+    confidenceThreshold = confidence_threshold;
+    confidenceSamplePeriod = confidence_sample_period;
+    confidenceViolationRateThreshold = confidence_violation_rate_threshold;
+    confidenceThrottlePeriod = confidence_throttle_period;
+    confidenceMinAccesses = confidence_min_accesses;
+    confidenceTableEntries = confidence_table_entries;
+    confidenceCostGateEnable = confidence_cost_gate_enable;
+    mdbConfidenceEnable = mdb_confidence_enable;
+    mdbNoOverlapThreshold = mdb_no_overlap_threshold;
 
     DPRINTF(StoreSet, "StoreSet: Creating store set object.\n");
     DPRINTF(StoreSet, "StoreSet: SSIT size: %i, LFST size: %i.\n",
             SSITSize, LFSTSize);
+
+    fatal_if(confidenceEnable && confidenceThreshold == 0,
+             "StoreSet confidence threshold must be greater than zero");
+    fatal_if(confidenceEnable && confidenceSamplePeriod == 0,
+             "StoreSet confidence sample period must be greater than zero");
+    fatal_if(confidenceEnable && confidenceMinAccesses == 0,
+             "StoreSet confidence min accesses must be greater than zero");
+    fatal_if(confidenceEnable && confidenceTableEntries == 0,
+             "StoreSet confidence table entries must be greater than zero");
+    fatal_if(confidenceViolationRateThreshold > 100,
+             "StoreSet confidence violation-rate threshold must be <= 100");
+    fatal_if(mdbConfidenceEnable && mdbNoOverlapThreshold == 0,
+             "StoreSet MDB no-overlap threshold must be greater than zero");
+    fatal_if(confidenceEnable && mdbConfidenceEnable,
+             "StoreSet pair and MDB confidence modes are mutually exclusive");
 
     SSIT.init(SSITSize, _SSIT_assoc, _replPolicy, _indexingPolicy,
 	      SSITEntry(genTagExtractor(_indexingPolicy)));
@@ -105,17 +172,113 @@ StoreSet::init(uint64_t clear_period, size_t _SSIT_entries,
     }
 
     memOpsPred = 0;
+    pairConfidence.clear();
+    pairTouchCounter = 0;
+    pairEvictions = 0;
 }
 
 
+StoreSet::PairState &
+StoreSet::pairState(Addr store_PC, Addr load_PC)
+{
+    PairKey key{store_PC, load_PC};
+    auto it = pairConfidence.find(key);
+    if (it != pairConfidence.end()) {
+        it->second.lastTouch = ++pairTouchCounter;
+        return it->second;
+    }
+
+    if (confidenceTableEntries != 0 &&
+        pairConfidence.size() >= confidenceTableEntries) {
+        auto victim = pairConfidence.end();
+        for (auto candidate = pairConfidence.begin();
+             candidate != pairConfidence.end(); ++candidate) {
+            if (victim == pairConfidence.end() ||
+                candidate->second.lastTouch < victim->second.lastTouch) {
+                victim = candidate;
+            }
+        }
+        assert(victim != pairConfidence.end());
+        pairConfidence.erase(victim);
+        ++pairEvictions;
+    }
+
+    auto result = pairConfidence.emplace(key, PairState{});
+    result.first->second.lastTouch = ++pairTouchCounter;
+    return result.first->second;
+}
+
 void
-StoreSet::violation(Addr store_PC, Addr load_PC)
+StoreSet::updateEwma(uint64_t &average, uint64_t sample)
+{
+    if (average == 0) {
+        average = sample;
+    } else {
+        average = (average * 7 + sample) >> 3;
+    }
+}
+
+void
+StoreSet::recordPairAccess(PairState &state)
+{
+    if (state.windowAccesses >= confidenceSamplePeriod) {
+        state.windowAccesses >>= 1;
+        state.windowViolations >>= 1;
+    }
+
+    ++state.windowAccesses;
+}
+
+bool
+StoreSet::recordPairViolation(Addr store_PC, Addr load_PC,
+                              InstSeqNum seq_distance)
+{
+    PairState &state = pairState(store_PC, load_PC);
+
+    state.mode = PairMode::Wait;
+    state.noOverlapStreak = 0;
+    state.bypassChecks = 0;
+    if (seq_distance != 0) {
+        updateEwma(state.violationDistanceEwma, seq_distance);
+    }
+
+    if (state.windowAccesses == 0) {
+        state.windowAccesses = 1;
+    }
+    ++state.windowViolations;
+
+    uint64_t violation_pct =
+        static_cast<uint64_t>(state.windowViolations) * 100;
+    uint64_t threshold_pct =
+        static_cast<uint64_t>(state.windowAccesses) *
+        confidenceViolationRateThreshold;
+
+    bool throttle_activated = false;
+    if (confidenceThrottlePeriod != 0 &&
+        state.windowAccesses >= confidenceMinAccesses &&
+        violation_pct >= threshold_pct) {
+        throttle_activated = state.throttleRemaining == 0;
+        state.throttleRemaining = confidenceThrottlePeriod;
+    }
+
+    DPRINTF(StoreSet, "StoreSet: violation for pair store %#x, load %#x, "
+            "rate %u/%u, throttle remaining %u\n", store_PC, load_PC,
+            state.windowViolations, state.windowAccesses,
+            state.throttleRemaining);
+
+    return throttle_activated;
+}
+
+bool
+StoreSet::violation(Addr store_PC, Addr load_PC, InstSeqNum seq_distance)
 {
     auto ld_entry = SSIT.findEntry({load_PC});
     auto st_entry = SSIT.findEntry({store_PC});
 
     bool valid_load_SSID  = ld_entry && ld_entry->isValid();
     bool valid_store_SSID = st_entry && st_entry->isValid();
+    bool mdb_reset = mdbConfidenceEnable && valid_load_SSID &&
+        ld_entry->noOverlapCount() != 0;
 
     if (!valid_load_SSID && !valid_store_SSID) {
         // Calculate a new SSID here.
@@ -175,6 +338,16 @@ StoreSet::violation(Addr store_PC, Addr load_PC)
                     store_SSID, load_PC, store_PC);
         }
     }
+
+    if (mdbConfidenceEnable) {
+        resetMdbPrediction(load_PC);
+    }
+
+    if (confidenceEnable) {
+        return recordPairViolation(store_PC, load_PC, seq_distance);
+    }
+
+    return mdb_reset;
 }
 
 void
@@ -228,9 +401,10 @@ StoreSet::insertStore(Addr store_PC, InstSeqNum store_seq_num, ThreadID tid)
     }
 }
 
-InstSeqNum
+StoreSet::CheckInstResult
 StoreSet::checkInst(Addr PC)
 {
+    CheckInstResult result;
     auto entry = SSIT.findEntry({PC});
     bool valid_ssit = entry && entry->isValid();
 
@@ -239,8 +413,8 @@ StoreSet::checkInst(Addr PC)
     if (!valid_ssit) {
         DPRINTF(StoreSet, "Inst %#x has no SSID\n", PC);
 
-        // Return 0 if there's no valid entry.
-        return 0;
+        result.reason = CheckInstReason::NoSSID;
+        return result;
     } else {
         inst_SSID = entry->getSSID();
 
@@ -251,14 +425,161 @@ StoreSet::checkInst(Addr PC)
             DPRINTF(StoreSet, "Inst %#x with SSID %i had no "
                     "dependency\n", PC, inst_SSID);
 
-            return 0;
+            result.reason = CheckInstReason::NoLFST;
+            return result;
         } else {
             DPRINTF(StoreSet, "Inst %#x with SSID %i had LFST "
                     "inum of %i\n", PC, inst_SSID, LFST[inst_SSID]);
 
-            return LFST[inst_SSID];
+            result.storeSeqNum = LFST[inst_SSID];
+            result.reason = CheckInstReason::Predicted;
+            return result;
         }
     }
+}
+
+StoreSet::PairDecision
+StoreSet::checkPair(Addr store_PC, Addr load_PC)
+{
+    if (!confidenceEnable) {
+        return {true, PairDecisionReason::Disabled};
+    }
+
+    PairState &state = pairState(store_PC, load_PC);
+    recordPairAccess(state);
+
+    if (state.throttleRemaining != 0) {
+        --state.throttleRemaining;
+        DPRINTF(StoreSet, "StoreSet: pair store %#x, load %#x forced to "
+                "wait by throttle, remaining %u\n", store_PC, load_PC,
+                state.throttleRemaining);
+        return {true, PairDecisionReason::Throttled};
+    }
+
+    if (state.mode == PairMode::Wait) {
+        DPRINTF(StoreSet, "StoreSet: pair store %#x, load %#x in wait mode, "
+                "no-overlap streak %u/%u\n", store_PC, load_PC,
+                state.noOverlapStreak, confidenceThreshold);
+        return {true, PairDecisionReason::StrongWait};
+    }
+
+    if (confidenceCostGateEnable && state.violationDistanceEwma != 0 &&
+        state.waitCostEwma <= state.violationDistanceEwma) {
+        DPRINTF(StoreSet, "StoreSet: pair store %#x, load %#x kept waiting "
+                "by cost gate, wait ewma %llu, violation-distance ewma %llu\n",
+                store_PC, load_PC,
+                static_cast<unsigned long long>(state.waitCostEwma),
+                static_cast<unsigned long long>(state.violationDistanceEwma));
+        return {true, PairDecisionReason::StrongWait};
+    }
+
+    ++state.bypassChecks;
+    if (state.bypassChecks >= confidenceSamplePeriod) {
+        state.bypassChecks = 0;
+        DPRINTF(StoreSet, "StoreSet: pair store %#x, load %#x sampled after "
+                "%u bypass candidates\n", store_PC, load_PC,
+                confidenceSamplePeriod);
+        return {true, PairDecisionReason::Sample};
+    }
+
+    DPRINTF(StoreSet, "StoreSet: pair store %#x, load %#x bypassed LFST "
+            "candidate, bypass count %u/%u\n", store_PC, load_PC,
+            state.bypassChecks, confidenceSamplePeriod);
+
+    return {false, PairDecisionReason::Bypass};
+}
+
+void
+StoreSet::resolvePrediction(Addr store_PC, Addr load_PC, bool overlap)
+{
+    if (!confidenceEnable) {
+        return;
+    }
+
+    PairState &state = pairState(store_PC, load_PC);
+
+    if (overlap) {
+        state.mode = PairMode::Wait;
+        state.noOverlapStreak = 0;
+        state.bypassChecks = 0;
+
+        DPRINTF(StoreSet, "StoreSet: pair store %#x, load %#x overlapped, "
+                "returning to strong wait\n", store_PC, load_PC);
+        return;
+    }
+
+    if (state.noOverlapStreak < confidenceThreshold) {
+        ++state.noOverlapStreak;
+    }
+
+    if (state.noOverlapStreak >= confidenceThreshold) {
+        state.mode = PairMode::Bypass;
+    }
+
+    DPRINTF(StoreSet, "StoreSet: pair store %#x, load %#x no-overlap, "
+            "streak %u/%u, mode %s\n", store_PC, load_PC,
+            state.noOverlapStreak, confidenceThreshold,
+            state.mode == PairMode::Bypass ? "bypass" : "wait");
+}
+
+void
+StoreSet::recordWaitCost(Addr store_PC, Addr load_PC, uint64_t wait_ticks)
+{
+    if (!confidenceEnable) {
+        return;
+    }
+
+    PairState &state = pairState(store_PC, load_PC);
+    updateEwma(state.waitCostEwma, wait_ticks);
+}
+
+bool
+StoreSet::checkMdbBypass(Addr load_PC) const
+{
+    if (!mdbConfidenceEnable) {
+        return false;
+    }
+
+    auto entry = SSIT.findEntry({load_PC});
+    return entry && entry->isValid() &&
+        entry->noOverlapCount() >= mdbNoOverlapThreshold;
+}
+
+bool
+StoreSet::resolveMdbPrediction(Addr load_PC, bool overlap)
+{
+    if (!mdbConfidenceEnable) {
+        return false;
+    }
+
+    auto entry = SSIT.findEntry({load_PC});
+    if (!entry || !entry->isValid()) {
+        return false;
+    }
+
+    if (overlap) {
+        entry->resetNoOverlapCount();
+        return false;
+    }
+
+    return entry->recordNoOverlap(mdbNoOverlapThreshold);
+}
+
+bool
+StoreSet::resetMdbPrediction(Addr load_PC)
+{
+    if (!mdbConfidenceEnable) {
+        return false;
+    }
+
+    auto entry = SSIT.findEntry({load_PC});
+    if (!entry || !entry->isValid()) {
+        return false;
+    }
+
+    bool had_confidence = entry->noOverlapCount() != 0;
+    entry->resetNoOverlapCount();
+    return had_confidence;
 }
 
 void
@@ -337,6 +658,7 @@ StoreSet::clear()
     }
 
     storeList.clear();
+    pairConfidence.clear();
 }
 
 void
