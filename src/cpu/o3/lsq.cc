@@ -265,6 +265,24 @@ LSQ::cachePortBusy(bool is_load)
 }
 
 void
+LSQ::collectStoreSetOracleOlderStores(
+    const DynInstPtr &load_inst,
+    std::vector<StoreSetOracleStoreInfo> &stores)
+{
+    ThreadID tid = load_inst->threadNumber;
+
+    thread[tid].collectStoreSetOracleOlderStores(load_inst, stores);
+}
+
+void
+LSQ::markStoreSetOracleBypassed(const DynInstPtr &load_inst)
+{
+    ThreadID tid = load_inst->threadNumber;
+
+    thread[tid].markStoreSetOracleBypassed(load_inst);
+}
+
+void
 LSQ::insertLoad(const DynInstPtr &load_inst)
 {
     ThreadID tid = load_inst->threadNumber;

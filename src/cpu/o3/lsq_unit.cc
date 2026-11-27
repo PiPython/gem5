@@ -234,6 +234,7 @@ LSQUnit::resetState()
 
     retryPkt = NULL;
     memDepViolator = NULL;
+    storeSetOracleBypassedLoads.clear();
 
     stalled = false;
 
@@ -410,6 +411,41 @@ LSQUnit::insertStore(const DynInstPtr& store_inst)
     storeQueue.back().set(store_inst);
 
     stats.sqAvgOccupancy = queueOccupancy(storeQueue);
+}
+
+void
+LSQUnit::collectStoreSetOracleOlderStores(
+    const DynInstPtr &load_inst,
+    std::vector<LSQ::StoreSetOracleStoreInfo> &stores)
+{
+    assert(load_inst->isLoad());
+    stores.clear();
+
+    auto store_it = load_inst->sqIt;
+    assert(store_it >= storeWBIt);
+    while (store_it != storeWBIt && !load_inst->isDataPrefetch()) {
+        store_it--;
+        assert(store_it->valid());
+        assert(store_it->instruction()->seqNum < load_inst->seqNum);
+
+        const auto &store_inst = store_it->instruction();
+        LSQ::StoreSetOracleStoreInfo store;
+        store.seqNum = store_inst->seqNum;
+        store.storePC = store_inst->pcState().instAddr();
+        if (store_inst->effAddrValid() && store_it->size() != 0) {
+            store.addrValid = true;
+            store.effAddr = store_inst->effAddr;
+            store.effSize = store_it->size();
+        }
+        stores.push_back(store);
+    }
+}
+
+void
+LSQUnit::markStoreSetOracleBypassed(const DynInstPtr &load_inst)
+{
+    assert(load_inst->isLoad());
+    storeSetOracleBypassedLoads.insert(load_inst->seqNum);
 }
 
 DynInstPtr
@@ -746,6 +782,8 @@ LSQUnit::commitLoad()
     DPRINTF(LSQUnit, "Committing head load instruction, PC %s\n",
             inst->pcState());
 
+    storeSetOracleBypassedLoads.erase(inst->seqNum);
+
     // Update histogram with memory latency from load
     // Only take latency from load demand that where issued and did not fault
     if (!inst->isInstPrefetch() && !inst->isDataPrefetch()
@@ -976,6 +1014,8 @@ LSQUnit::squash(const InstSeqNum &squashed_num)
               htmStarts, htmStops);
         }
         // Clear the smart pointer to make sure it is decremented.
+        storeSetOracleBypassedLoads.erase(
+            loadQueue.back().instruction()->seqNum);
         loadQueue.back().instruction()->setSquashed();
         loadQueue.back().clear();
 
@@ -1403,6 +1443,94 @@ LSQUnit::read(LSQRequest *request, ssize_t load_idx)
         WritebackEvent *wb = new WritebackEvent(load_inst, main_pkt, this);
         cpu->schedule(wb, cpu->clockEdge(delay));
         return NoFault;
+    }
+
+    auto oracle_guard = storeSetOracleBypassedLoads.find(load_inst->seqNum);
+    if (oracle_guard != storeSetOracleBypassedLoads.end()) {
+        auto store_it = load_inst->sqIt;
+        assert(store_it >= storeWBIt);
+        while (store_it != storeWBIt && !load_inst->isDataPrefetch()) {
+            store_it--;
+            assert(store_it->valid());
+            assert(store_it->instruction()->seqNum < load_inst->seqNum);
+
+            const auto &store_inst = store_it->instruction();
+            const int store_size = store_it->size();
+            bool must_wait = false;
+
+            if (store_size == 0 || !store_inst->effAddrValid()) {
+                must_wait = true;
+            } else if (store_inst->strictlyOrdered() ||
+                       (store_it->hasRequest() &&
+                        store_it->request()->mainReq() &&
+                        store_it->request()->mainReq()
+                            ->isCacheMaintenance())) {
+                must_wait = false;
+            } else if (!store_it->hasRequest() ||
+                       !store_it->request()->mainReq()) {
+                must_wait = true;
+            } else {
+                auto req_s = request->mainReq()->getVaddr();
+                auto req_e = req_s + request->mainReq()->getSize();
+                auto st_s = store_inst->effAddr;
+                auto st_e = st_s + store_size;
+
+                bool store_has_lower_limit = req_s >= st_s;
+                bool store_has_upper_limit = req_e <= st_e;
+                bool lower_load_has_store_part = req_s < st_e;
+                bool upper_load_has_store_part = req_e > st_s;
+
+                auto coverage = AddrRangeCoverage::NoAddrRangeCoverage;
+                if (!store_inst->isAtomic() &&
+                    store_has_lower_limit && store_has_upper_limit &&
+                    !request->mainReq()->isLLSC()) {
+                    coverage = store_it->request()->mainReq()->isMasked() ?
+                        AddrRangeCoverage::PartialAddrRangeCoverage :
+                        AddrRangeCoverage::FullAddrRangeCoverage;
+                } else if (
+                    (!request->mainReq()->isLLSC() &&
+                     ((store_has_lower_limit && lower_load_has_store_part) ||
+                      (store_has_upper_limit && upper_load_has_store_part) ||
+                      (lower_load_has_store_part &&
+                       upper_load_has_store_part))) ||
+                    (request->mainReq()->isLLSC() &&
+                     ((store_has_lower_limit || upper_load_has_store_part) &&
+                      (store_has_upper_limit || lower_load_has_store_part))) ||
+                    (store_inst->isAtomic() &&
+                     ((store_has_lower_limit || upper_load_has_store_part) &&
+                      (store_has_upper_limit || lower_load_has_store_part)))) {
+                    coverage = AddrRangeCoverage::PartialAddrRangeCoverage;
+                }
+
+                must_wait =
+                    coverage == AddrRangeCoverage::PartialAddrRangeCoverage;
+            }
+
+            if (must_wait) {
+                if (!stalled ||
+                    (stalled &&
+                     load_inst->seqNum <
+                     loadQueue[stallingLoadIdx].instruction()->seqNum)) {
+                    stalled = true;
+                    stallingStoreIsn = store_inst->seqNum;
+                    stallingLoadIdx = load_idx;
+                }
+
+                iewStage->rescheduleMemInst(load_inst);
+                load_inst->clearIssued();
+                load_inst->effAddrValid(false);
+                ++stats.rescheduledLoads;
+
+                request->discard();
+                load_entry.setRequest(nullptr);
+                DPRINTF(LSQUnit, "StoreSet oracle LSQ guard stalled load "
+                        "[sn:%lli] on older store [sn:%lli]\n",
+                        load_inst->seqNum, store_inst->seqNum);
+                return NoFault;
+            }
+        }
+
+        storeSetOracleBypassedLoads.erase(oracle_guard);
     }
 
     // Check the SQ for any previous stores that might lead to forwarding

@@ -78,6 +78,7 @@ namespace o3
 class FUPool;
 class CPU;
 class IEW;
+class LSQ;
 
 class IQUnit : public SimObject
 {
@@ -218,6 +219,9 @@ class InstructionQueue
 
     /** Destructs the IQ. */
     ~InstructionQueue();
+
+    /** Sets the LSQ pointer used by oracle-only MemDepUnit inspection. */
+    void setLSQ(LSQ *lsq_ptr);
 
     /** Returns the name of the IQ. */
     std::string name() const;

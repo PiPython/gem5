@@ -267,6 +267,14 @@ InstructionQueue::~InstructionQueue()
 #endif
 }
 
+void
+InstructionQueue::setLSQ(LSQ *lsq_ptr)
+{
+    for (ThreadID tid = 0; tid < MaxThreads; tid++) {
+        memDepUnit[tid].setLSQ(lsq_ptr);
+    }
+}
+
 std::string
 InstructionQueue::name() const
 {
@@ -1060,6 +1068,8 @@ InstructionQueue::commit(const InstSeqNum &inst, ThreadID tid)
 {
     DPRINTF(IQ, "[tid:%i] Committing instructions older than [sn:%llu]\n",
             tid,inst);
+
+    memDepUnit[tid].commit(inst);
 
     ListIt iq_it = instList[tid].begin();
 

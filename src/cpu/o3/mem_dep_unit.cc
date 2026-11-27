@@ -40,6 +40,7 @@
 #include "cpu/o3/dyn_inst.hh"
 #include "cpu/o3/inst_queue.hh"
 #include "cpu/o3/limits.hh"
+#include "cpu/o3/lsq.hh"
 #include "cpu/o3/mem_dep_unit.hh"
 #include "debug/MemDepUnit.hh"
 #include "params/BaseO3CPU.hh"
@@ -82,6 +83,7 @@ MemDepUnit::MemDepUnit(const BaseO3CPUParams &params)
       stats(nullptr)
 {
     DPRINTF(MemDepUnit, "Creating MemDepUnit object.\n");
+    configureStoreSetOracle(params);
 }
 
 MemDepUnit::~MemDepUnit()
@@ -132,6 +134,7 @@ MemDepUnit::init(const BaseO3CPUParams &params, ThreadID tid, CPU *cpu)
                  params.store_set_mdb_no_overlap_threshold);
 
     depCheckShift = params.LSQDepCheckShift;
+    configureStoreSetOracle(params);
 
     std::string stats_group_name = csprintf("MemDepUnit__%i", tid);
     cpu->addStatGroup(stats_group_name.c_str(), &stats);
@@ -662,6 +665,168 @@ MemDepUnit::recordStoreSetOracleWaitCost(const MemDepEntryPtr &entry)
 }
 
 void
+MemDepUnit::resolveStoreSetOraclePrediction(const MemDepEntryPtr &entry)
+{
+    auto &prediction = entry->storeSetPrediction;
+    if (!prediction.valid || !prediction.oracle) {
+        return;
+    }
+
+    bool resolved = false;
+    bool overlap = storeSetOraclePredictionOverlaps(entry, resolved);
+    if (!resolved) {
+        ++stats.storeSetOracleFeedbackUnresolved;
+        recordStoreSetOracleTrace(entry, 'U');
+        prediction.valid = false;
+        return;
+    }
+
+    if (overlap) {
+        ++stats.storeSetOracleFeedbackOverlap;
+        recordStoreSetOracleTrace(entry, '1');
+    } else {
+        ++stats.storeSetOracleFeedbackNoOverlap;
+        recordStoreSetOracleTrace(entry, '0');
+    }
+
+    prediction.valid = false;
+}
+
+void
+MemDepUnit::captureStoreSetOracleOlderStores(const MemDepEntryPtr &entry,
+                                             ThreadID tid)
+{
+    auto &prediction = entry->storeSetPrediction;
+    if (!prediction.valid || !prediction.oracle) {
+        return;
+    }
+
+    prediction.oracleOlderStores.clear();
+    fatal_if(!lsqPtr,
+             "StoreSet oracle requires an LSQ pointer before inserting "
+             "memory instructions");
+
+    std::vector<LSQ::StoreSetOracleStoreInfo> older_stores;
+    lsqPtr->collectStoreSetOracleOlderStores(entry->inst, older_stores);
+
+    for (const auto &older_store : older_stores) {
+        if (older_store.seqNum == prediction.storeSeqNum) {
+            continue;
+        }
+        MemDepEntry::StoreSetPrediction::OracleOlderStore store;
+        store.seqNum = older_store.seqNum;
+        store.storePC = older_store.storePC;
+        store.addrValid = older_store.addrValid;
+        store.effAddr = older_store.effAddr;
+        store.effSize = older_store.effSize;
+        prediction.oracleOlderStores.push_back(store);
+    }
+
+    if (storeSetOracleCompletedStoreLimit == 0) {
+        return;
+    }
+
+    for (const auto &store : storeSetOracleCompletedStores) {
+        if (store.seqNum < entry->inst->seqNum) {
+            prediction.oracleOlderStores.push_back(store);
+        }
+    }
+}
+
+void
+MemDepUnit::updateStoreSetOracleStoreAddress(const DynInstPtr &store_inst)
+{
+    if (!storeSetOracleEnabled() ||
+        (!store_inst->isStore() && !store_inst->isAtomic()) ||
+        !store_inst->effAddrValid() || store_inst->effSize == 0) {
+        return;
+    }
+
+    MemDepEntry::StoreSetPrediction::OracleOlderStore completed_store;
+    completed_store.seqNum = store_inst->seqNum;
+    completed_store.storePC = store_inst->pcState().instAddr();
+    completed_store.addrValid = true;
+    completed_store.effAddr = store_inst->effAddr;
+    completed_store.effSize = store_inst->effSize;
+    storeSetOracleCompletedStores.push_back(completed_store);
+    while (storeSetOracleCompletedStores.size() >
+           storeSetOracleCompletedStoreLimit) {
+        storeSetOracleCompletedStores.pop_front();
+    }
+
+    for (auto &hash_entry : memDepHash) {
+        auto &entry = hash_entry.second;
+        if (!entry || !entry->inst || !entry->inst->isLoad()) {
+            continue;
+        }
+        auto &prediction = entry->storeSetPrediction;
+        if (!prediction.valid || !prediction.oracle) {
+            continue;
+        }
+
+        for (auto &older_store : prediction.oracleOlderStores) {
+            if (older_store.seqNum == store_inst->seqNum) {
+                older_store.addrValid = true;
+                older_store.effAddr = store_inst->effAddr;
+                older_store.effSize = store_inst->effSize;
+                break;
+            }
+        }
+    }
+}
+
+bool
+MemDepUnit::storeSetOraclePredictionOverlaps(const MemDepEntryPtr &entry,
+                                             bool &resolved) const
+{
+    const auto &prediction = entry->storeSetPrediction;
+    resolved = false;
+
+    if (!entry->inst->effAddrValid() || entry->inst->effSize == 0) {
+        return true;
+    }
+
+    Addr load_addr1 = entry->inst->effAddr >> depCheckShift;
+    Addr load_addr2 = (entry->inst->effAddr + entry->inst->effSize - 1) >>
+        depCheckShift;
+
+    if (!prediction.storeAddrValid || prediction.storeEffSize == 0) {
+        return true;
+    }
+
+    Addr store_addr1 = prediction.storeEffAddr >> depCheckShift;
+    Addr store_addr2 = (prediction.storeEffAddr + prediction.storeEffSize -
+        1) >> depCheckShift;
+    if (store_addr1 <= load_addr2 && store_addr2 >= load_addr1) {
+        resolved = true;
+        return true;
+    }
+
+    bool unresolved_store = false;
+    for (const auto &store : prediction.oracleOlderStores) {
+        if (!store.addrValid || store.effSize == 0) {
+            unresolved_store = true;
+            continue;
+        }
+
+        store_addr1 = store.effAddr >> depCheckShift;
+        store_addr2 = (store.effAddr + store.effSize - 1) >>
+            depCheckShift;
+        if (store_addr1 <= load_addr2 && store_addr2 >= load_addr1) {
+            resolved = true;
+            return true;
+        }
+    }
+
+    if (unresolved_store) {
+        return true;
+    }
+
+    resolved = true;
+    return false;
+}
+
+void
 MemDepUnit::setIQ(InstructionQueue *iq_ptr)
 {
     iqPtr = iq_ptr;
@@ -755,6 +920,9 @@ MemDepUnit::insert(const DynInstPtr &inst)
     StoreSet::PairDecision store_set_decision;
     bool has_store_set_decision = false;
     bool has_store_set_mdb = false;
+    bool has_store_set_oracle = false;
+    uint64_t store_set_oracle_candidate_id = 0;
+    uint64_t store_set_oracle_pair_occurrence = 0;
 
     // If there is a producing store, try to find the entry.
     for (auto producing_store : producing_stores) {
@@ -764,6 +932,88 @@ MemDepUnit::insert(const DynInstPtr &inst)
 
         if (hash_it != memDepHash.end()) {
             if (!barrier_dependency && store_set_prediction.candidate() &&
+                    producing_store == store_set_prediction.storeSeqNum &&
+                    inst->isLoad() && storeSetOracleEnabled()) {
+                const Addr store_pc =
+                    hash_it->second->inst->pcState().instAddr();
+                const Addr load_pc = inst->pcState().instAddr();
+                const uint64_t pair_occurrence =
+                    nextStoreSetOracleOccurrence(store_pc, load_pc);
+                const uint64_t candidate_id = ++storeSetOracleCandidateId;
+                ++stats.storeSetOracleCandidates;
+
+                if (storeSetOracleViolating()) {
+                    OracleTraceKey key{store_pc, load_pc, pair_occurrence};
+                    if (storeSetOracleViolationReplaySet.find(key) !=
+                        storeSetOracleViolationReplaySet.end()) {
+                        ++stats.storeSetOracleViolationRepairWaits;
+                        ++stats.storeSetOracleReplayWaits;
+                    } else {
+                        ++stats.storeSetOracleReplayBypassed;
+                        inst_entry->storeSetPrediction.oracle = true;
+                        inst_entry->storeSetPrediction.oracleBypassed = true;
+                        inst_entry->storeSetPrediction.storeSeqNum =
+                            producing_store;
+                        inst_entry->storeSetPrediction.storePC = store_pc;
+                        inst_entry->storeSetPrediction.oracleCandidateId =
+                            candidate_id;
+                        inst_entry->storeSetPrediction.oraclePairOccurrence =
+                            pair_occurrence;
+                        storeSetOracleBypassedLoads[inst->seqNum] =
+                            OracleBypassRecord{candidate_id, pair_occurrence,
+                                               store_pc, load_pc};
+                        DPRINTF(MemDepUnit,
+                                "Producer [sn:%lli] bypassed by StoreSet "
+                                "violation oracle\n", producing_store);
+                        continue;
+                    }
+                } else if (storeSetOracleReplaying()) {
+                    const OracleTraceEntry *trace =
+                        findStoreSetOracleTrace(store_pc, load_pc,
+                                                pair_occurrence);
+                    if (!trace || trace->candidateId != candidate_id) {
+                        ++stats.storeSetOracleReplayMisses;
+                        ++stats.storeSetOracleReplayWaits;
+                    } else if (trace->overlap == '0') {
+                        OracleTraceKey key{store_pc, load_pc,
+                                           pair_occurrence};
+                        if (storeSetOracleViolationReplaySet.find(key) !=
+                            storeSetOracleViolationReplaySet.end()) {
+                            ++stats.storeSetOracleViolationRepairWaits;
+                            ++stats.storeSetOracleReplayWaits;
+                        } else {
+                            ++stats.storeSetOracleReplayBypassed;
+                            ++stats.storeSetOracleFeedbackNoOverlap;
+                            inst_entry->storeSetPrediction.oracle = true;
+                            inst_entry->storeSetPrediction.oracleBypassed =
+                                true;
+                            inst_entry->storeSetPrediction.storeSeqNum =
+                                producing_store;
+                            inst_entry->storeSetPrediction.storePC = store_pc;
+                            inst_entry->storeSetPrediction.oracleCandidateId =
+                                candidate_id;
+                            inst_entry->storeSetPrediction
+                                .oraclePairOccurrence = pair_occurrence;
+                            storeSetOracleBypassedLoads[inst->seqNum] =
+                                OracleBypassRecord{candidate_id,
+                                                   pair_occurrence,
+                                                   store_pc, load_pc};
+                            DPRINTF(MemDepUnit,
+                                    "Producer [sn:%lli] bypassed by "
+                                    "StoreSet oracle replay\n",
+                                    producing_store);
+                            continue;
+                        }
+                    } else {
+                        ++stats.storeSetOracleReplayWaits;
+                    }
+                }
+
+                store_set_entry = hash_it->second;
+                has_store_set_oracle = true;
+                store_set_oracle_candidate_id = candidate_id;
+                store_set_oracle_pair_occurrence = pair_occurrence;
+            } else if (!barrier_dependency && store_set_prediction.candidate() &&
                     producing_store == store_set_prediction.storeSeqNum &&
                     depPred.confidenceEnabled() && inst->isLoad()) {
                 const Addr store_pc =
@@ -859,7 +1109,8 @@ MemDepUnit::insert(const DynInstPtr &inst)
 
         inst_entry->memDeps = store_entries.size();
 
-        if ((depPred.confidenceEnabled() || depPred.mdbConfidenceEnabled()) &&
+        if ((depPred.confidenceEnabled() || depPred.mdbConfidenceEnabled() ||
+             storeSetOracleEnabled()) &&
             inst->isLoad() && store_set_entry) {
             inst_entry->storeSetPrediction.valid = true;
             inst_entry->storeSetPrediction.storeSeqNum =
@@ -873,7 +1124,17 @@ MemDepUnit::insert(const DynInstPtr &inst)
             if (has_store_set_mdb) {
                 inst_entry->storeSetPrediction.mdb = true;
             }
+            if (has_store_set_oracle) {
+                inst_entry->storeSetPrediction.oracle = true;
+                inst_entry->storeSetPrediction.oracleCandidateId =
+                    store_set_oracle_candidate_id;
+                inst_entry->storeSetPrediction.oraclePairOccurrence =
+                    store_set_oracle_pair_occurrence;
+            }
             inst_entry->storeSetPrediction.waitStartTick = curTick();
+            if (has_store_set_oracle) {
+                captureStoreSetOracleOlderStores(inst_entry, tid);
+            }
             ++stats.storeSetPredictedLoads;
         }
 
@@ -1034,7 +1295,12 @@ MemDepUnit::completed(const DynInstPtr &inst)
 void
 MemDepUnit::completeInst(const DynInstPtr &inst)
 {
-    if ((depPred.confidenceEnabled() || depPred.mdbConfidenceEnabled()) &&
+    if (storeSetOracleEnabled() && (inst->isStore() || inst->isAtomic())) {
+        updateStoreSetOracleStoreAddress(inst);
+    }
+
+    if ((depPred.confidenceEnabled() || depPred.mdbConfidenceEnabled() ||
+         storeSetOracleEnabled()) &&
         inst->isLoad()) {
         MemDepHashIt hash_it = memDepHash.find(inst->seqNum);
         if (hash_it != memDepHash.end()) {
@@ -1043,6 +1309,9 @@ MemDepUnit::completeInst(const DynInstPtr &inst)
             }
             if (depPred.mdbConfidenceEnabled()) {
                 resolveMdbPrediction(hash_it->second);
+            }
+            if (storeSetOracleEnabled()) {
+                resolveStoreSetOraclePrediction(hash_it->second);
             }
         }
     }
@@ -1109,10 +1378,13 @@ MemDepUnit::wakeDependents(const DynInstPtr &inst)
                 woken_inst->inst->seqNum);
 
         auto &prediction = woken_inst->storeSetPrediction;
-        if ((depPred.confidenceEnabled() || depPred.mdbConfidenceEnabled()) &&
+        if ((depPred.confidenceEnabled() || depPred.mdbConfidenceEnabled() ||
+             storeSetOracleEnabled()) &&
             prediction.valid &&
             prediction.storeSeqNum == inst->seqNum) {
-            if (prediction.mdb) {
+            if (prediction.oracle) {
+                recordStoreSetOracleWaitCost(woken_inst);
+            } else if (prediction.mdb) {
                 recordMdbWaitCost(woken_inst);
             } else {
                 recordStoreSetWaitCost(woken_inst);
@@ -1192,10 +1464,20 @@ MemDepUnit::squash(const InstSeqNum &squashed_num, ThreadID tid)
         loadBarrierSNs.erase((*squash_it)->seqNum);
 
         storeBarrierSNs.erase((*squash_it)->seqNum);
+        storeSetOracleBypassedLoads.erase((*squash_it)->seqNum);
 
         hash_it = memDepHash.find((*squash_it)->seqNum);
 
         assert(hash_it != memDepHash.end());
+
+        if (storeSetOracleRecording()) {
+            auto &prediction = hash_it->second->storeSetPrediction;
+            if (prediction.valid && prediction.oracle) {
+                recordStoreSetOracleTrace(hash_it->second, 'U');
+                ++stats.storeSetOracleFeedbackUnresolved;
+                prediction.valid = false;
+            }
+        }
 
         (*hash_it).second->squashed = true;
 
@@ -1220,6 +1502,10 @@ MemDepUnit::violation(const DynInstPtr &store_inst,
     DPRINTF(MemDepUnit, "Passing violating PCs to store sets,"
             " load: %#x, store: %#x\n", violating_load->pcState().instAddr(),
             store_inst->pcState().instAddr());
+
+    if (storeSetOracleReplaying() || storeSetOracleViolating()) {
+        recordStoreSetOracleViolation(store_inst, violating_load);
+    }
 
     // Tell the memory dependence unit of the violation.
     InstSeqNum seq_distance = 0;
@@ -1295,6 +1581,20 @@ MemDepUnit::resolveMdbPrediction(const MemDepEntryPtr &entry)
     auto &prediction = entry->storeSetPrediction;
     if (!prediction.valid || !prediction.mdb) {
         return;
+    }
+
+    if (!prediction.storeAddrValid && lsqPtr) {
+        std::vector<LSQ::StoreSetOracleStoreInfo> older_stores;
+        lsqPtr->collectStoreSetOracleOlderStores(entry->inst, older_stores);
+        for (const auto &store : older_stores) {
+            if (store.seqNum == prediction.storeSeqNum && store.addrValid &&
+                store.effSize != 0) {
+                prediction.storeAddrValid = true;
+                prediction.storeEffAddr = store.effAddr;
+                prediction.storeEffSize = store.effSize;
+                break;
+            }
+        }
     }
 
     if (!entry->inst->effAddrValid() || entry->inst->effSize == 0 ||

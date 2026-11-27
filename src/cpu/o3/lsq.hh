@@ -712,6 +712,23 @@ class LSQ
     /** Ticks the LSQ. */
     void tick();
 
+    struct StoreSetOracleStoreInfo
+    {
+        InstSeqNum seqNum = 0;
+        Addr storePC = 0;
+        bool addrValid = false;
+        Addr effAddr = 0;
+        unsigned effSize = 0;
+    };
+
+    /** Collect older SQ stores still able to affect a StoreSet-oracle load. */
+    void collectStoreSetOracleOlderStores(
+        const DynInstPtr &load_inst,
+        std::vector<StoreSetOracleStoreInfo> &stores);
+
+    /** Mark a replay-bypassed StoreSet oracle load for LSQ safety gating. */
+    void markStoreSetOracleBypassed(const DynInstPtr &load_inst);
+
     /** Inserts a load into the LSQ. */
     void insertLoad(const DynInstPtr &load_inst);
     /** Inserts a store into the LSQ. */

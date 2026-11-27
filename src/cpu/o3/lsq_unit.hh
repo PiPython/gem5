@@ -47,6 +47,8 @@
 #include <map>
 #include <memory>
 #include <queue>
+#include <unordered_set>
+#include <vector>
 
 #include "arch/generic/debugfaults.hh"
 #include "arch/generic/vec_reg.hh"
@@ -243,6 +245,14 @@ class LSQUnit
     void insertLoad(const DynInstPtr &load_inst);
     /** Inserts a store instruction. */
     void insertStore(const DynInstPtr &store_inst);
+
+    /** Collect older SQ stores still able to affect a StoreSet-oracle load. */
+    void collectStoreSetOracleOlderStores(
+        const DynInstPtr &load_inst,
+        std::vector<LSQ::StoreSetOracleStoreInfo> &stores);
+
+    /** Mark a replay-bypassed StoreSet oracle load for LSQ safety gating. */
+    void markStoreSetOracleBypassed(const DynInstPtr &load_inst);
 
     /** Check for ordering violations in the LSQ. For a store squash if we
      * ever find a conflicting load. For a load, only squash if we
@@ -515,6 +525,9 @@ class LSQUnit
 
     /** The oldest load that caused a memory ordering violation. */
     DynInstPtr memDepViolator;
+
+    /** Replay-bypassed StoreSet oracle loads that still need LSQ guarding. */
+    std::unordered_set<InstSeqNum> storeSetOracleBypassedLoads;
 
     /** Flag for memory model. */
     bool needsTSO;
