@@ -26,12 +26,17 @@
  * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
 
+#include <exception>
+#include <iomanip>
 #include <map>
 #include <memory>
+#include <sstream>
+#include <string>
 #include <vector>
 
 #include "base/compiler.hh"
 #include "base/debug.hh"
+#include "base/logging.hh"
 #include "cpu/o3/dyn_inst.hh"
 #include "cpu/o3/inst_queue.hh"
 #include "cpu/o3/limits.hh"
@@ -53,7 +58,7 @@ int MemDepUnit::MemDepEntry::memdep_erase = 0;
 #endif
 
 MemDepUnit::MemDepUnit()
-    : depCheckShift(0), iqPtr(NULL), stats(nullptr)
+    : depCheckShift(0), iqPtr(NULL), lsqPtr(NULL), stats(nullptr)
 {}
 
 MemDepUnit::MemDepUnit(const BaseO3CPUParams &params)
@@ -73,6 +78,7 @@ MemDepUnit::MemDepUnit(const BaseO3CPUParams &params)
               params.store_set_mdb_no_overlap_threshold),
       depCheckShift(params.LSQDepCheckShift),
       iqPtr(NULL),
+      lsqPtr(NULL),
       stats(nullptr)
 {
     DPRINTF(MemDepUnit, "Creating MemDepUnit object.\n");
@@ -212,7 +218,43 @@ MemDepUnit::MemDepUnitStats::MemDepUnitStats(statistics::Group *parent)
                statistics::units::Count::get(),
                "Number of real violations that reset nonzero MDB confidence."),
       ADD_STAT(storeSetMdbWaitTicks, statistics::units::Tick::get(),
-               "Total ticks spent waiting on load-PC MDB LFST candidates.")
+               "Total ticks spent waiting on load-PC MDB LFST candidates."),
+      ADD_STAT(storeSetOracleCandidates, statistics::units::Count::get(),
+               "Number of StoreSet LFST candidates seen by oracle mode."),
+      ADD_STAT(storeSetOracleRecorded, statistics::units::Count::get(),
+               "Number of StoreSet oracle trace records written."),
+      ADD_STAT(storeSetOracleReplayBypassed,
+               statistics::units::Count::get(),
+               "Number of StoreSet oracle replay candidates bypassed."),
+      ADD_STAT(storeSetOracleReplayWaits,
+               statistics::units::Count::get(),
+               "Number of StoreSet oracle replay candidates that waited."),
+      ADD_STAT(storeSetOracleReplayMisses,
+               statistics::units::Count::get(),
+               "Number of StoreSet oracle replay candidates missing from "
+               "the trace or otherwise mismatched."),
+      ADD_STAT(storeSetOracleFeedbackOverlap,
+               statistics::units::Count::get(),
+               "Number of StoreSet oracle waited edges with overlapping "
+               "load/store addresses."),
+      ADD_STAT(storeSetOracleFeedbackNoOverlap,
+               statistics::units::Count::get(),
+               "Number of StoreSet oracle waited edges with non-overlapping "
+               "load/store addresses."),
+      ADD_STAT(storeSetOracleFeedbackUnresolved,
+               statistics::units::Count::get(),
+               "Number of StoreSet oracle waited edges without enough "
+               "address information."),
+      ADD_STAT(storeSetOracleWaitTicks, statistics::units::Tick::get(),
+               "Total ticks spent waiting on StoreSet oracle-tracked edges."),
+      ADD_STAT(storeSetOracleViolationRepairRecords,
+               statistics::units::Count::get(),
+               "Number of replay-bypassed StoreSet oracle candidates that "
+               "caused an actual memory-order violation."),
+      ADD_STAT(storeSetOracleViolationRepairWaits,
+               statistics::units::Count::get(),
+               "Number of StoreSet oracle replay candidates forced to wait "
+               "by violation-repair replay.")
 {
 }
 
@@ -246,12 +288,389 @@ MemDepUnit::takeOverFrom()
     loadBarrierSNs.clear();
     storeBarrierSNs.clear();
     depPred.clear();
+    storeSetOracleCandidateId = 0;
+    storeSetOraclePairOccurrences.clear();
+    storeSetOracleCompletedStores.clear();
+    storeSetOracleBypassedLoads.clear();
+}
+
+MemDepUnit::StoreSetOracleMode
+MemDepUnit::parseStoreSetOracleMode(const std::string &mode) const
+{
+    if (mode == "off") {
+        return StoreSetOracleMode::Off;
+    }
+    if (mode == "record") {
+        return StoreSetOracleMode::Record;
+    }
+    if (mode == "replay") {
+        return StoreSetOracleMode::Replay;
+    }
+    if (mode == "violation") {
+        return StoreSetOracleMode::Violation;
+    }
+
+    fatal("Invalid store_set_oracle_mode '%s'; expected off, record, replay, "
+          "or violation\n", mode.c_str());
+}
+
+bool
+MemDepUnit::storeSetOracleEnabled() const
+{
+    return storeSetOracleMode != StoreSetOracleMode::Off;
+}
+
+bool
+MemDepUnit::storeSetOracleRecording() const
+{
+    return storeSetOracleMode == StoreSetOracleMode::Record;
+}
+
+bool
+MemDepUnit::storeSetOracleReplaying() const
+{
+    return storeSetOracleMode == StoreSetOracleMode::Replay;
+}
+
+bool
+MemDepUnit::storeSetOracleViolating() const
+{
+    return storeSetOracleMode == StoreSetOracleMode::Violation;
+}
+
+void
+MemDepUnit::configureStoreSetOracle(const BaseO3CPUParams &params)
+{
+    storeSetOracleMode = parseStoreSetOracleMode(params.store_set_oracle_mode);
+    storeSetOracleTracePath = params.store_set_oracle_trace;
+    storeSetOracleViolationTracePath =
+        params.store_set_oracle_violation_trace;
+    storeSetOracleViolationReplay =
+        params.store_set_oracle_violation_replay;
+    storeSetOracleCandidateId = 0;
+    storeSetOracleCompletedStoreLimit =
+        params.store_set_oracle_completed_store_window;
+    storeSetOraclePairOccurrences.clear();
+    storeSetOracleReplay.clear();
+    storeSetOracleViolationReplaySet.clear();
+    storeSetOracleCompletedStores.clear();
+    storeSetOracleBypassedLoads.clear();
+
+    if (storeSetOracleTraceOut.is_open()) {
+        storeSetOracleTraceOut.close();
+    }
+    if (storeSetOracleViolationTraceOut.is_open()) {
+        storeSetOracleViolationTraceOut.close();
+    }
+
+    fatal_if(params.store_set_confidence_enable && storeSetOracleEnabled(),
+             "StoreSet oracle mode and StoreSet confidence gating are "
+             "mutually exclusive");
+    fatal_if(params.store_set_mdb_confidence_enable && storeSetOracleEnabled(),
+             "StoreSet oracle mode and StoreSet MDB confidence gating are "
+             "mutually exclusive");
+
+    if (!storeSetOracleEnabled()) {
+        return;
+    }
+
+    fatal_if(!storeSetOracleViolating() && storeSetOracleTracePath.empty(),
+             "store_set_oracle_trace must be set when "
+             "store_set_oracle_mode is record or replay");
+    fatal_if(storeSetOracleViolating() &&
+             storeSetOracleViolationTracePath.empty(),
+             "store_set_oracle_violation_trace must be set when "
+             "store_set_oracle_mode is violation");
+    fatal_if(storeSetOracleViolationReplay &&
+             storeSetOracleViolationTracePath.empty(),
+             "store_set_oracle_violation_trace must be set when "
+             "store_set_oracle_violation_replay is true");
+
+    if (storeSetOracleRecording()) {
+        storeSetOracleTraceOut.open(storeSetOracleTracePath,
+                                    std::ios::out | std::ios::trunc);
+        fatal_if(!storeSetOracleTraceOut.is_open(),
+                 "Could not open StoreSet oracle trace '%s' for writing",
+                 storeSetOracleTracePath.c_str());
+        storeSetOracleTraceOut
+            << "candidate_id,pair_occurrence,store_pc,load_pc,"
+            << "seq_distance,overlap,wait_ticks\n";
+    } else if (storeSetOracleReplaying()) {
+        loadStoreSetOracleTrace(storeSetOracleTracePath);
+        if (!storeSetOracleViolationTracePath.empty()) {
+            if (storeSetOracleViolationReplay) {
+                loadStoreSetOracleViolationTrace(
+                    storeSetOracleViolationTracePath);
+                storeSetOracleViolationTraceOut.open(
+                    storeSetOracleViolationTracePath,
+                    std::ios::out | std::ios::app);
+                fatal_if(!storeSetOracleViolationTraceOut.is_open(),
+                         "Could not open StoreSet oracle violation trace "
+                         "'%s' for appending",
+                         storeSetOracleViolationTracePath.c_str());
+            } else {
+                storeSetOracleViolationTraceOut.open(
+                    storeSetOracleViolationTracePath,
+                    std::ios::out | std::ios::trunc);
+                fatal_if(!storeSetOracleViolationTraceOut.is_open(),
+                         "Could not open StoreSet oracle violation trace "
+                         "'%s' for writing",
+                         storeSetOracleViolationTracePath.c_str());
+                storeSetOracleViolationTraceOut
+                    << "candidate_id,pair_occurrence,store_pc,load_pc,"
+                    << "violating_store_pc,seq_distance\n";
+            }
+        }
+    } else if (storeSetOracleViolating()) {
+        std::ifstream existing(storeSetOracleViolationTracePath);
+        bool has_records = existing.is_open() &&
+            existing.peek() != std::ifstream::traits_type::eof();
+        existing.close();
+
+        if (has_records) {
+            loadStoreSetOracleViolationTrace(
+                storeSetOracleViolationTracePath);
+        }
+
+        storeSetOracleViolationTraceOut.open(
+            storeSetOracleViolationTracePath,
+            std::ios::out | std::ios::app);
+        fatal_if(!storeSetOracleViolationTraceOut.is_open(),
+                 "Could not open StoreSet oracle violation trace '%s' for "
+                 "appending", storeSetOracleViolationTracePath.c_str());
+        if (!has_records) {
+            storeSetOracleViolationTraceOut
+                << "candidate_id,pair_occurrence,store_pc,load_pc,"
+                << "violating_store_pc,seq_distance\n";
+        }
+    }
+}
+
+uint64_t
+MemDepUnit::nextStoreSetOracleOccurrence(Addr store_pc, Addr load_pc)
+{
+    OraclePairKey key{store_pc, load_pc};
+    uint64_t &occurrence = storeSetOraclePairOccurrences[key];
+    ++occurrence;
+    return occurrence;
+}
+
+const MemDepUnit::OracleTraceEntry *
+MemDepUnit::findStoreSetOracleTrace(Addr store_pc, Addr load_pc,
+                                    uint64_t pair_occurrence) const
+{
+    OracleTraceKey key{store_pc, load_pc, pair_occurrence};
+    auto it = storeSetOracleReplay.find(key);
+    if (it == storeSetOracleReplay.end()) {
+        return nullptr;
+    }
+    return &it->second;
+}
+
+void
+MemDepUnit::loadStoreSetOracleTrace(const std::string &path)
+{
+    std::ifstream trace(path);
+    fatal_if(!trace.is_open(),
+             "Could not open StoreSet oracle trace '%s' for replay",
+             path.c_str());
+
+    std::string line;
+    uint64_t line_num = 0;
+    while (std::getline(trace, line)) {
+        ++line_num;
+        if (line.empty()) {
+            continue;
+        }
+        if (line.rfind("candidate_id,", 0) == 0) {
+            continue;
+        }
+
+        std::stringstream ss(line);
+        std::vector<std::string> columns;
+        std::string column;
+        while (std::getline(ss, column, ',')) {
+            columns.push_back(column);
+        }
+
+        fatal_if(columns.size() != 7,
+                 "Malformed StoreSet oracle trace line %llu in '%s'",
+                 static_cast<unsigned long long>(line_num), path.c_str());
+
+        OracleTraceEntry entry;
+        try {
+            entry.candidateId = std::stoull(columns[0], nullptr, 0);
+            entry.pairOccurrence = std::stoull(columns[1], nullptr, 0);
+            entry.storePC = std::stoull(columns[2], nullptr, 0);
+            entry.loadPC = std::stoull(columns[3], nullptr, 0);
+            entry.seqDistance = std::stoull(columns[4], nullptr, 0);
+            fatal_if(columns[5].empty(),
+                     "Missing overlap column in StoreSet oracle trace line "
+                     "%llu in '%s'",
+                     static_cast<unsigned long long>(line_num),
+                     path.c_str());
+            entry.overlap = columns[5][0];
+            entry.waitTicks = std::stoull(columns[6], nullptr, 0);
+        } catch (const std::exception &e) {
+            fatal("Could not parse StoreSet oracle trace line %llu in '%s': "
+                  "%s\n", static_cast<unsigned long long>(line_num),
+                  path.c_str(), e.what());
+        }
+
+        fatal_if(entry.overlap != '0' && entry.overlap != '1' &&
+                 entry.overlap != 'U',
+                 "Invalid overlap value '%c' in StoreSet oracle trace line "
+                 "%llu in '%s'",
+                 entry.overlap, static_cast<unsigned long long>(line_num),
+                 path.c_str());
+
+        OracleTraceKey key{entry.storePC, entry.loadPC,
+                           entry.pairOccurrence};
+        auto inserted = storeSetOracleReplay.emplace(key, entry);
+        fatal_if(!inserted.second,
+                 "Duplicate StoreSet oracle trace entry for store %#x, "
+                 "load %#x, occurrence %llu in '%s'",
+                 entry.storePC, entry.loadPC,
+                 static_cast<unsigned long long>(entry.pairOccurrence),
+                 path.c_str());
+    }
+}
+
+void
+MemDepUnit::loadStoreSetOracleViolationTrace(const std::string &path)
+{
+    std::ifstream trace(path);
+    fatal_if(!trace.is_open(),
+             "Could not open StoreSet oracle violation trace '%s' for replay",
+             path.c_str());
+
+    std::string line;
+    uint64_t line_num = 0;
+    while (std::getline(trace, line)) {
+        ++line_num;
+        if (line.empty()) {
+            continue;
+        }
+        if (line.rfind("candidate_id,", 0) == 0) {
+            continue;
+        }
+
+        std::stringstream ss(line);
+        std::vector<std::string> columns;
+        std::string column;
+        while (std::getline(ss, column, ',')) {
+            columns.push_back(column);
+        }
+
+        fatal_if(columns.size() != 6,
+                 "Malformed StoreSet oracle violation trace line %llu "
+                 "in '%s'",
+                 static_cast<unsigned long long>(line_num), path.c_str());
+
+        OracleTraceKey key;
+        try {
+            key.pairOccurrence = std::stoull(columns[1], nullptr, 0);
+            key.storePC = std::stoull(columns[2], nullptr, 0);
+            key.loadPC = std::stoull(columns[3], nullptr, 0);
+        } catch (const std::exception &e) {
+            fatal("Could not parse StoreSet oracle violation trace line "
+                  "%llu in '%s': %s\n",
+                  static_cast<unsigned long long>(line_num),
+                  path.c_str(), e.what());
+        }
+
+        storeSetOracleViolationReplaySet.insert(key);
+    }
+}
+
+void
+MemDepUnit::recordStoreSetOracleTrace(const MemDepEntryPtr &entry,
+                                      char overlap)
+{
+    if (!storeSetOracleRecording()) {
+        return;
+    }
+
+    auto &prediction = entry->storeSetPrediction;
+    if (!prediction.valid || !prediction.oracle) {
+        return;
+    }
+
+    InstSeqNum seq_distance = 0;
+    if (entry->inst && entry->inst->seqNum > prediction.storeSeqNum) {
+        seq_distance = entry->inst->seqNum - prediction.storeSeqNum;
+    }
+
+    storeSetOracleTraceOut << prediction.oracleCandidateId << ','
+        << prediction.oraclePairOccurrence << ",0x" << std::hex
+        << prediction.storePC << ",0x" << entry->inst->pcState().instAddr()
+        << std::dec << ',' << seq_distance << ',' << overlap << ','
+        << prediction.waitTicks << '\n';
+    storeSetOracleTraceOut.flush();
+    ++stats.storeSetOracleRecorded;
+}
+
+void
+MemDepUnit::recordStoreSetOracleViolation(
+    const DynInstPtr &store_inst, const DynInstPtr &violating_load)
+{
+    if (!storeSetOracleViolationTraceOut.is_open()) {
+        return;
+    }
+
+    auto it = storeSetOracleBypassedLoads.find(violating_load->seqNum);
+    if (it == storeSetOracleBypassedLoads.end()) {
+        return;
+    }
+
+    const auto &record = it->second;
+    OracleTraceKey key{record.storePC, record.loadPC,
+                       record.pairOccurrence};
+    if (!storeSetOracleViolationReplaySet.insert(key).second) {
+        storeSetOracleBypassedLoads.erase(it);
+        return;
+    }
+
+    InstSeqNum seq_distance = 0;
+    if (violating_load->seqNum > store_inst->seqNum) {
+        seq_distance = violating_load->seqNum - store_inst->seqNum;
+    }
+
+    storeSetOracleViolationTraceOut << record.candidateId << ','
+        << record.pairOccurrence << ",0x" << std::hex
+        << record.storePC << ",0x" << record.loadPC << ",0x"
+        << store_inst->pcState().instAddr() << std::dec << ','
+        << seq_distance << '\n';
+    storeSetOracleViolationTraceOut.flush();
+    ++stats.storeSetOracleViolationRepairRecords;
+
+    storeSetOracleBypassedLoads.erase(it);
+}
+
+void
+MemDepUnit::recordStoreSetOracleWaitCost(const MemDepEntryPtr &entry)
+{
+    auto &prediction = entry->storeSetPrediction;
+    if (!prediction.valid || !prediction.oracle ||
+        prediction.waitCostRecorded) {
+        return;
+    }
+
+    prediction.waitTicks = curTick() - prediction.waitStartTick;
+    stats.storeSetOracleWaitTicks += prediction.waitTicks;
+    prediction.waitCostRecorded = true;
 }
 
 void
 MemDepUnit::setIQ(InstructionQueue *iq_ptr)
 {
     iqPtr = iq_ptr;
+}
+
+void
+MemDepUnit::setLSQ(LSQ *lsq_ptr)
+{
+    lsqPtr = lsq_ptr;
 }
 
 void
@@ -653,6 +1072,16 @@ MemDepUnit::completeInst(const DynInstPtr &inst)
             DPRINTF(MemDepUnit, "%s barrier completed: %s SN:%lli\n",
                                 barrier_type, inst->pcState(), inst->seqNum);
         }
+    }
+}
+
+void
+MemDepUnit::commit(const InstSeqNum &committed_num)
+{
+    auto it = storeSetOracleBypassedLoads.begin();
+    while (it != storeSetOracleBypassedLoads.end() &&
+           it->first <= committed_num) {
+        it = storeSetOracleBypassedLoads.erase(it);
     }
 }
 

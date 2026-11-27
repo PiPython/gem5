@@ -197,6 +197,31 @@ class BaseO3CPU(BaseCPU):
         "Consecutive no-overlap waits required before a load-PC MDB entry "
         "bypasses LFST dependencies",
     )
+    store_set_oracle_mode = Param.String(
+        "off",
+        "StoreSet LFST gating oracle mode: off, record, replay, or violation",
+    )
+    store_set_oracle_trace = Param.String(
+        "",
+        "StoreSet oracle CSV trace path for record output or replay input",
+    )
+    store_set_oracle_violation_trace = Param.String(
+        "",
+        "StoreSet oracle violation-repair CSV trace path; replay writes "
+        "actual bypass-caused violations unless "
+        "store_set_oracle_violation_replay is true",
+    )
+    store_set_oracle_violation_replay = Param.Bool(
+        False,
+        "Use store_set_oracle_violation_trace as a blacklist of dynamic "
+        "oracle candidates that must wait",
+    )
+    store_set_oracle_completed_store_window = Param.Unsigned(
+        0,
+        "Number of recently completed stores included in StoreSet oracle "
+        "hazard recording; zero keeps the oracle scoped to current "
+        "MemDepUnit-visible stores",
+    )
     LFSTSize = Param.Unsigned(1024, "Last fetched store table size")
     SSITSize = Param.MemorySize("1024", "Store set ID table size")
     SSITAssoc = Param.Unsigned(1, "SSIT table associativity")
